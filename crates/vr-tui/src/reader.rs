@@ -17,6 +17,14 @@ use crate::theme;
 /// The lines kept between the cursor and the window's edge.
 const SCROLL_OFF: usize = 3;
 
+/// Where in the window to put the cursor's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Top,
+    Middle,
+    Bottom,
+}
+
 /// A picture of the text being read.
 pub(crate) struct Shown {
     pub id: u32,
@@ -76,6 +84,10 @@ fn picture_sources(blocks: &[Block], sources: &mut Vec<String>) {
 /// A place in the text that holds when it's laid out again: the number of the block, how many
 /// lines into it, and how many lines the block had, counting the blank one after it.
 type Place = (usize, usize, usize);
+
+/// The block number that stands for the lines above the text: the title and what's under it.
+/// The place's second number is then the line itself.
+const HEADER: usize = usize::MAX;
 
 impl Reader {
     /// A post from a feed. `about` is the line under its title.
@@ -151,11 +163,16 @@ impl Reader {
         let (top, cursor) = if first {
             // The place it was left at last time, as so many millionths through its block.
             let kept = self.post.position.max(0.0);
-            let place = (
-                kept.floor() as usize,
-                (kept.fract() * 1e6) as usize,
-                1_000_000,
-            );
+            let place = if kept == 0.0 {
+                // Not begun, or read to its end: from the title.
+                (HEADER, 0, 1)
+            } else {
+                (
+                    kept.floor() as usize,
+                    (kept.fract() * 1e6) as usize,
+                    1_000_000,
+                )
+            };
             (place, place)
         } else {
             (self.place_of(self.top), self.place_of(self.cursor.0))
@@ -254,7 +271,7 @@ impl Reader {
 
     fn place_of(&self, line: usize) -> Place {
         let Some(line) = line.checked_sub(self.header) else {
-            return (0, 0, 1);
+            return (HEADER, line, 1);
         };
         let block = self
             .starts
@@ -268,8 +285,8 @@ impl Reader {
     /// arriving or the window's width changing, the place is as far through as it was, and the
     /// block's last line stays its last.
     fn line_of(&self, (block, offset, length): Place) -> usize {
-        if self.starts.is_empty() || (block, offset) == (0, 0) {
-            return 0;
+        if block == HEADER || self.starts.is_empty() {
+            return offset.min(self.header.saturating_sub(1));
         }
         let block = block.min(self.starts.len() - 1);
         let (start, now) = self.block_lines(block);
@@ -283,14 +300,39 @@ impl Reader {
         self.header + start + into.min(now - 1)
     }
 
-    fn last_top(&self) -> usize {
+    /// The top the window has when the text's last line is its last.
+    fn end_top(&self) -> usize {
         self.lines.len().saturating_sub(self.height.max(1))
+    }
+
+    /// The furthest the window goes: the text's last line near its top, as in Vim, with
+    /// nothing under it.
+    fn last_top(&self) -> usize {
+        let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
+        self.lines.len().saturating_sub(1 + off).max(self.end_top())
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Moves the window so the cursor's line is at its top, its middle or its bottom, as far
+    /// from an edge as the cursor is kept: `zt`, `zz`, `zb`.
+    pub fn view(&mut self, at: View) {
+        let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
+        let line = self.cursor.0;
+        self.top = match at {
+            View::Top => line.saturating_sub(off),
+            View::Middle => line.saturating_sub(self.height / 2),
+            View::Bottom => (line + off + 1).saturating_sub(self.height),
+        }
+        .min(self.last_top());
     }
 
     /// The place to come back to: the number of the block the cursor is in, and in the
     /// fraction how far through it. A post read to its end starts again from the top.
     pub fn position(&self) -> f64 {
-        if self.lines.is_empty() || self.top >= self.last_top() {
+        if self.lines.is_empty() || self.top >= self.end_top() {
             return 0.0;
         }
         let (block, offset, length) = self.place_of(self.cursor.0);
@@ -421,7 +463,9 @@ impl Reader {
 
     /// The cursor and the window together, down or up by lines.
     pub fn page(&mut self, by: isize) {
-        self.top = self.top.saturating_add_signed(by).min(self.last_top());
+        // No further than the text's end at the window's bottom: a page of nothing is no use.
+        let furthest = self.end_top().max(self.top);
+        self.top = self.top.saturating_add_signed(by).min(furthest);
         self.move_lines(by);
     }
 

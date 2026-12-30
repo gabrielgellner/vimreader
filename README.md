@@ -41,6 +41,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 - A count before a key does it that many times: `3j`, `2w`. `5G` goes to the fifth line.
 - `s` jumps to text in sight, as flash.nvim does: type what's there, then the letter that appears
   beside the match. `Enter` takes the nearest.
+- `zt`, `zz` and `zb` put the cursor's line at the window's top, middle and bottom.
+- `:set nu rnu` numbers the lines down the left, counted from the cursor as in Vim, in a post and
+  in the outline. `:set nonu nornu` takes them away. What's set is kept.
 - `Tab` and `S-Tab` go to the next and the previous link, and the bottom line shows where it goes.
 - `Enter` reads the link here, with the article taken out of its page. `C-o` comes back and `C-i`
   goes forward again.

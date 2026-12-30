@@ -25,7 +25,7 @@ use crate::graphics;
 use crate::jobs::{Done, Jobs};
 use crate::jump::Jump;
 use crate::layout::{Target, fit, wrap};
-use crate::reader::{Reader, Shown};
+use crate::reader::{Reader, Shown, View};
 use crate::theme;
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -74,6 +74,10 @@ const HELP: &[(&str, &str)] = &[
         "a count before a key does it that many times, or goes to the line",
     ),
     ("s", "jump: type what you see, then the letter beside it"),
+    (
+        "zt zz zb",
+        "the cursor's line to the window's top, middle, bottom",
+    ),
     ("K", "what the word under the cursor means"),
     ("C-o C-i", "back from a link, and forward again"),
     ("] [", "the next, the previous post from the same blog"),
@@ -92,6 +96,10 @@ const HELP: &[(&str, &str)] = &[
         "subscribe to what feeds.toml lists and isn't here yet",
     ),
     (":unsubscribe", "drop the subscription under the cursor"),
+    (
+        ":set nu rnu",
+        "line numbers, from the cursor; nonu, nornu for off",
+    ),
     ("q Esc", "back, or quit"),
 ];
 
@@ -148,6 +156,10 @@ pub struct App {
     new_posts: usize,
     /// `g` or `z`, waiting for its second key.
     prefix: Option<char>,
+    /// Whether lines are numbered down the left, and whether from the cursor: Vim's `number`
+    /// and `relativenumber`.
+    number: bool,
+    relative: bool,
     /// The count typed before a key: `3` in `3j`.
     count: Option<usize>,
     /// The jump to text in sight that `s` started, while it's being typed.
@@ -341,6 +353,8 @@ impl App {
             asked: 0,
             new_posts: 0,
             prefix: None,
+            number: false,
+            relative: false,
             count: None,
             jump: None,
             help: false,
@@ -360,6 +374,12 @@ impl App {
             quit: false,
             now: vr_core::now(),
         };
+        let on = |name| {
+            app.store
+                .setting(name)
+                .map(|value| value.as_deref() == Some("on"))
+        };
+        (app.number, app.relative) = (on("number")?, on("relativenumber")?);
         app.reload()?;
         Ok(app)
     }
@@ -761,13 +781,16 @@ impl App {
 
     /// Lays the post being read out for the body of the window, and returns its column.
     fn lay_out_reader(&mut self, body: Rect) -> Option<Rect> {
+        let gutter = self.gutter(self.reader.as_ref()?.line_count());
         let reader = self.reader.as_mut()?;
-        let width = body.width.saturating_sub(4).min(TEXT_WIDTH);
+        let width = body.width.saturating_sub(4 + gutter).min(TEXT_WIDTH);
         reader.height = body.height as usize;
         reader.lay_out(width as usize, self.cell, &mut self.graphics);
         reader.scroll(0);
+        // In the middle, or as far left as leaves room for the line numbers.
+        let x = ((body.width - width) / 2).max(gutter + u16::from(gutter > 0));
         Some(Rect {
-            x: body.x + (body.width - width) / 2,
+            x: body.x + x,
             width,
             ..body
         })
@@ -1024,6 +1047,84 @@ impl App {
         Ok(())
     }
 
+    /// `:set`, for the options Vim has that mean something here: `number` and
+    /// `relativenumber`, as `nu` and `rnu` too, with `no` before to turn one off and `!` after
+    /// to turn it over. What's set is kept for next time.
+    fn set_options(&mut self, argument: &str) -> Result<()> {
+        if argument.is_empty() {
+            let on = |on: bool| if on { "" } else { "no" };
+            self.status = format!(
+                "{}number {}relativenumber",
+                on(self.number),
+                on(self.relative)
+            );
+        }
+        for option in argument.split_whitespace() {
+            let (name, toggle) = match option.strip_suffix('!') {
+                Some(name) => (name, true),
+                None => (option, false),
+            };
+            let (name, on) = match name.strip_prefix("no") {
+                Some(name) if matches!(name, "nu" | "number" | "rnu" | "relativenumber") => {
+                    (name, false)
+                }
+                _ => (name, true),
+            };
+            let (setting, value) = match name {
+                "nu" | "number" => ("number", &mut self.number),
+                "rnu" | "relativenumber" => ("relativenumber", &mut self.relative),
+                _ => {
+                    self.status = format!("no option called {option}: number, relativenumber");
+                    continue;
+                }
+            };
+            *value = if toggle { !*value } else { on };
+            self.store
+                .set_setting(setting, if *value { "on" } else { "off" })?;
+        }
+        Ok(())
+    }
+
+    /// How many columns the line numbers take beside so many lines, with none when they're
+    /// off: three digits at least, as in Vim, so the text doesn't shift as a post grows.
+    fn gutter(&self, lines: usize) -> u16 {
+        match self.number || self.relative {
+            true => lines.to_string().len().max(3) as u16,
+            false => 0,
+        }
+    }
+
+    /// The numbers beside a window's lines. With `relativenumber` each is how far the line is
+    /// from the cursor's, which then has its own number at the left with `number`, or 0.
+    fn numbers(
+        &self,
+        top: usize,
+        cursor: usize,
+        lines: usize,
+        height: usize,
+    ) -> Vec<Line<'static>> {
+        let width = self.gutter(lines) as usize;
+        if width == 0 {
+            return Vec::new();
+        }
+        (top..lines.min(top + height))
+            .map(|line| {
+                let here = Style::new().fg(theme::LAVENDER);
+                match (line == cursor, self.relative, self.number) {
+                    (true, true, true) => Line::styled(format!("{:<width$}", line + 1), here),
+                    (true, true, false) => Line::styled(format!("{:>width$}", 0), here),
+                    (true, false, _) => Line::styled(format!("{:>width$}", line + 1), here),
+                    (false, true, _) => {
+                        Line::styled(format!("{:>width$}", line.abs_diff(cursor)), theme::read())
+                    }
+                    (false, false, _) => {
+                        Line::styled(format!("{:>width$}", line + 1), theme::read())
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// A key while a jump is being typed: a letter beside a match goes to it, Enter to the
     /// nearest, and anything else is more of what's looked for.
     fn key_in_jump(&mut self, code: KeyCode) {
@@ -1062,6 +1163,7 @@ impl App {
     )]
     fn key_in_outline(&mut self, code: KeyCode, control: bool, prefix: Option<char>) -> Result<()> {
         let half = (self.height / 2).max(1) as isize;
+        let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
         match (prefix, code) {
             (Some('g'), KeyCode::Char('g')) => self.move_to(0),
             (Some('z'), KeyCode::Char('a')) => {
@@ -1071,6 +1173,15 @@ impl App {
                 } else {
                     Fold::Closed
                 });
+            }
+            (Some('z'), KeyCode::Char('t') | KeyCode::Enter) => {
+                self.top = self.cursor.saturating_sub(off);
+            }
+            (Some('z'), KeyCode::Char('z' | '.')) => {
+                self.top = self.cursor.saturating_sub(self.height / 2);
+            }
+            (Some('z'), KeyCode::Char('b' | '-')) => {
+                self.top = (self.cursor + off + 1).saturating_sub(self.height);
             }
             (Some('z'), KeyCode::Char('o')) => self.set_fold(Fold::Recent),
             (Some('z'), KeyCode::Char('c')) => self.set_fold(Fold::Closed),
@@ -1152,6 +1263,9 @@ impl App {
         match (prefix, code) {
             (Some('g'), KeyCode::Char('g')) => reader.go_top(),
             (Some('g'), KeyCode::Char('x')) => self.browse_target(),
+            (Some('z'), KeyCode::Char('t') | KeyCode::Enter) => reader.view(View::Top),
+            (Some('z'), KeyCode::Char('z' | '.')) => reader.view(View::Middle),
+            (Some('z'), KeyCode::Char('b' | '-')) => reader.view(View::Bottom),
             (Some(_), _) => {}
             (None, KeyCode::Char('d')) if control => reader.page(page / 2),
             (None, KeyCode::Char('u')) if control => reader.page(-page / 2),
@@ -1162,7 +1276,7 @@ impl App {
             (None, KeyCode::Char('o')) if control => self.go_back()?,
             (None, KeyCode::Char('i')) if control => self.go_forward(),
             (None, _) if control => {}
-            (None, KeyCode::Char('g')) => self.prefix = Some('g'),
+            (None, KeyCode::Char(c @ ('g' | 'z'))) => self.prefix = Some(c),
             (None, KeyCode::Char('j') | KeyCode::Down) => reader.move_lines(1),
             (None, KeyCode::Char('k') | KeyCode::Up) => reader.move_lines(-1),
             (None, KeyCode::Char('l') | KeyCode::Right) => reader.move_columns(1),
@@ -1303,6 +1417,7 @@ impl App {
             "r" | "refresh" => self.refresh(),
             "sync" if self.feeds_file.is_none() => self.status = "no feeds.toml".to_string(),
             "sync" => self.sync()?,
+            "set" | "se" => self.set_options(argument)?,
             "add" => {
                 // With no address: the link under the cursor, or the page a link led to.
                 let here = self
@@ -1402,7 +1517,15 @@ impl App {
         let lowest = (self.cursor + off + 1).min(self.rows.len());
         self.top = self.top.max(lowest.saturating_sub(self.height));
 
-        let width = area.width.saturating_sub(2).min(OUTLINE_WIDTH) as usize;
+        let numbers = self.numbers(self.top, self.cursor, self.rows.len(), self.height);
+        let gutter = numbers.first().map_or(0, |line| line.width() + 1) as u16;
+        let beside = Rect {
+            x: area.x + 1,
+            width: gutter.min(area.width.saturating_sub(1)),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(numbers), beside);
+        let width = area.width.saturating_sub(2 + gutter).min(OUTLINE_WIDTH) as usize;
         let lines: Vec<Line> = self
             .rows
             .iter()
@@ -1418,8 +1541,8 @@ impl App {
             })
             .collect();
         let area = Rect {
-            x: area.x + 1,
-            width: area.width.saturating_sub(1),
+            x: area.x + 1 + gutter,
+            width: area.width.saturating_sub(1 + gutter),
             ..area
         };
         frame.render_widget(Paragraph::new(lines), area);
@@ -1470,6 +1593,19 @@ impl App {
         };
         let Some(reader) = &self.reader else { return };
         frame.render_widget(Paragraph::new(reader.visible()), column);
+        let numbers = self.numbers(
+            reader.top,
+            reader.cursor.0,
+            reader.line_count(),
+            reader.height,
+        );
+        let gutter = numbers.first().map_or(0, Line::width) as u16;
+        let beside = Rect {
+            x: column.x.saturating_sub(gutter + 1),
+            width: gutter,
+            ..column
+        };
+        frame.render_widget(Paragraph::new(numbers), beside);
         if let Some(jump) = &self.jump {
             draw_jump(frame, column, reader.top, jump);
         }
@@ -2277,6 +2413,80 @@ mod tests {
         keys(&mut app, "sz");
         assert!(app.jump.is_none());
         assert_eq!(app.status, "nothing in sight has “z”");
+    }
+
+    #[test]
+    fn z_moves_the_window_about_the_cursor_s_line() {
+        let mut store = Store::in_memory().unwrap();
+        let html: String = (1..=40).map(|n| format!("<p>Paragraph {n}</p>")).collect();
+        let fetched = Fetched {
+            title: Some("Long".into()),
+            posts: vec![post("p", "A long post", 1, &html)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://long.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        keys(&mut app, "jl");
+        let height = screen(&mut app).len() - 1;
+        let top = |app: &App| app.reader.as_ref().unwrap().top;
+        // Paragraph 10 is on line 21, counting from none.
+        keys(&mut app, "22G");
+        screen(&mut app);
+        keys(&mut app, "zt");
+        assert_eq!(top(&app), 21 - SCROLL_OFF);
+        assert_eq!(screen(&mut app)[SCROLL_OFF].trim(), "Paragraph 10");
+        keys(&mut app, "zz");
+        assert_eq!(top(&app), 21 - height / 2);
+        keys(&mut app, "zb");
+        assert_eq!(top(&app), 21 + SCROLL_OFF + 1 - height);
+        assert_eq!(
+            app.reader.as_ref().unwrap().cursor.0,
+            21,
+            "the cursor stays on its line"
+        );
+
+        // At the end, zt still brings the last line up, with nothing under it.
+        keys(&mut app, "Gzt");
+        let shown = screen(&mut app);
+        assert_eq!(shown[SCROLL_OFF].trim(), "Paragraph 40");
+        assert_eq!(shown[SCROLL_OFF + 1].trim(), "");
+    }
+
+    #[test]
+    fn set_numbers_the_lines_and_remembers() {
+        let mut app = reading_links();
+        keys(&mut app, ":set nu rnu\n3j");
+        let shown = screen(&mut app);
+        let numbers: Vec<String> = shown[..5]
+            .iter()
+            .map(|line| {
+                line.chars()
+                    .take(3)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        // Far from the cursor's line, which has its own number at the left.
+        assert_eq!(numbers, ["  3", "  2", "  1", "4", "  1"], "{shown:?}");
+        assert!(shown[3].contains("See the first one"), "{shown:?}");
+        keys(&mut app, ":set nornu\n");
+        let shown = screen(&mut app);
+        assert!(shown[4].trim_start().starts_with("5 "), "{shown:?}");
+        assert_eq!(app.store.setting("number").unwrap().as_deref(), Some("on"));
+        assert_eq!(
+            app.store.setting("relativenumber").unwrap().as_deref(),
+            Some("off")
+        );
+        keys(&mut app, ":set nu!\n");
+        assert!(!app.number);
+        keys(&mut app, ":set wrap\n");
+        assert!(app.status.starts_with("no option called wrap"));
+        // In the outline too.
+        keys(&mut app, "q:set rnu\n");
+        let shown = screen(&mut app);
+        assert!(shown[0].trim_start().starts_with("1 "), "{shown:?}");
+        assert!(shown[1].trim_start().starts_with("0 "), "{shown:?}");
     }
 
     #[test]
