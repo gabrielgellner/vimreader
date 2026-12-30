@@ -63,6 +63,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   carries summaries is noticed, and the articles of its newest posts are fetched with the feed,
   as are posts that break off at "Read more". `full_text` in `feeds.toml` overrides the guess.
 
+`:search <words>` lists every post that has the words, in its title or its text, the best match
+first, with the line that matched. `/` in the outline narrows it by the titles of blogs and posts.
+
 The database is `vimreader.db` in `$VIMREADER_DATA`, or `~/.local/share/vimreader`.
 
 ## Layout
