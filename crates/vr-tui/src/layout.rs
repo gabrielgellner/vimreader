@@ -239,26 +239,59 @@ impl Page<'_> {
                     }
                 }
                 Block::Code(code) => {
+                    // Each word in the colour of what the page's highlighter said it is. A
+                    // block nothing was said of is all in the one colour code has in a line.
+                    let plain = match code.tokens.is_empty() {
+                        true => Style::new().fg(theme::CODE),
+                        false => Style::new().fg(theme::TEXT),
+                    };
                     // A line too long for the window goes on under itself, after a mark.
-                    let style = Style::new().fg(theme::CODE);
                     let wide = room.saturating_sub(4).max(8);
+                    let mut tokens = code.tokens.iter().peekable();
                     let mut rows = Vec::new();
-                    for text in code.lines() {
-                        let text = text.replace('\t', "    ");
-                        let mut piece = String::new();
-                        let mut lead = Span::raw("  ");
-                        for character in text.chars() {
-                            if piece.width() + character.width().unwrap_or(0) > wide {
-                                rows.push(vec![
-                                    lead,
-                                    Span::styled(std::mem::take(&mut piece), style),
-                                ]);
-                                lead = Span::styled("  ↪ ", theme::faint());
-                            }
-                            piece.push(character);
+                    let mut row = vec![Span::raw("  ")];
+                    let (mut piece, mut drawn, mut across) = (String::new(), plain, 0);
+                    let put = |row: &mut Vec<Span<'static>>, piece: &mut String, style: Style| {
+                        if !piece.is_empty() {
+                            row.push(Span::styled(std::mem::take(piece), style));
                         }
-                        rows.push(vec![lead, Span::styled(piece, style)]);
+                    };
+                    for (at, character) in code.text.char_indices() {
+                        while tokens.peek().is_some_and(|(range, _)| range.end <= at) {
+                            tokens.next();
+                        }
+                        if character == '\n' {
+                            put(&mut row, &mut piece, drawn);
+                            rows.push(std::mem::replace(&mut row, vec![Span::raw("  ")]));
+                            across = 0;
+                            continue;
+                        }
+                        let style = match tokens.peek() {
+                            Some((range, token)) if range.start <= at => theme::token(*token),
+                            _ => plain,
+                        };
+                        let (shown, times) = match character {
+                            '\t' => (' ', 4),
+                            other => (other, 1),
+                        };
+                        for _ in 0..times {
+                            let width = shown.width().unwrap_or(0);
+                            if across + width > wide {
+                                put(&mut row, &mut piece, drawn);
+                                let on = vec![Span::styled("  ↪ ", theme::faint())];
+                                rows.push(std::mem::replace(&mut row, on));
+                                across = 0;
+                            }
+                            if style != drawn {
+                                put(&mut row, &mut piece, drawn);
+                                drawn = style;
+                            }
+                            piece.push(shown);
+                            across += width;
+                        }
                     }
+                    put(&mut row, &mut piece, drawn);
+                    rows.push(row);
                     self.rows(
                         Wrapped {
                             rows,
@@ -705,6 +738,44 @@ mod tests {
                     target: Target::Picture("https://a.example/p.png".into()),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn code_is_coloured_by_what_its_words_are() {
+        let html = "<pre><span class=\"k\">let</span> x = <span class=\"s\">\"a long string\"</span>;</pre>";
+        let laid = lay_out(&doc::parse(html, None), 20, &Pictures::new());
+        assert_eq!(text(&laid.lines), ["  let x = \"a long ", "  ↪ string\";"]);
+        let colours = |line: &Line| -> Vec<(String, Option<ratatui::style::Color>)> {
+            let spans = line
+                .spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty());
+            spans
+                .map(|span| (span.content.to_string(), span.style.fg))
+                .collect()
+        };
+        assert_eq!(
+            colours(&laid.lines[0]),
+            [
+                ("let".to_string(), Some(theme::MAUVE)),
+                (" x = ".to_string(), Some(theme::TEXT)),
+                ("\"a long ".to_string(), Some(theme::GREEN)),
+            ]
+        );
+        // The string goes on in its colour on the line under.
+        assert_eq!(
+            colours(&laid.lines[1])[1..],
+            [
+                ("string\"".to_string(), Some(theme::GREEN)),
+                (";".to_string(), Some(theme::TEXT))
+            ]
+        );
+        // A block nothing is said of is all code's one colour.
+        let laid = lay_out(&doc::parse("<pre>x = 1</pre>", None), 20, &Pictures::new());
+        assert_eq!(
+            colours(&laid.lines[0]),
+            [("x = 1".to_string(), Some(theme::CODE))]
         );
     }
 

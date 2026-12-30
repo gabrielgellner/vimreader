@@ -69,6 +69,8 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 - A footnote's mark is in colour, and `Enter` on its line opens the note in a window by it. `Enter`
   again is the line's next note, and a digit follows that link of the note's. Notes that are
   cited are taken out of the post's end.
+- Code is coloured where the page's own highlighter has marked its keywords, strings and
+  comments, as Pygments, Chroma, Rouge, highlight.js and Prism do when they run on the server.
 - A box that opens (`<details>`) is shut, with `▸` before its summary. `za` or `Enter` on its line
   opens it.
 - `gl` lists the page's links: `Enter` reads one here, `o` opens it in the browser, `y` copies its

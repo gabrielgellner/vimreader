@@ -235,7 +235,13 @@ impl Client {
 /// taken from.
 pub fn extract_article(html: &str, url: &str) -> Result<Article, FetchError> {
     let none = |error: dom_smoothie::ReadabilityError| FetchError::NoArticle(error.to_string());
-    let article = dom_smoothie::Readability::new(html, Some(url), None)
+    // The classes are kept: they say which words of a code block are keywords and which are
+    // strings, and which links are footnotes.
+    let config = dom_smoothie::Config {
+        keep_classes: true,
+        ..Default::default()
+    };
+    let article = dom_smoothie::Readability::new(html, Some(url), Some(config))
         .map_err(none)?
         .parse()
         .map_err(none)?;
