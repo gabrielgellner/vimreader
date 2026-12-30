@@ -82,6 +82,12 @@ impl Source {
         source
     }
 
+    /// Of these, the ones the queue takes with nothing said: those that keep to a subject.
+    pub fn in_queue(sources: Vec<Source>) -> Vec<Source> {
+        let about = |source: &Source| source.topic.is_some();
+        sources.into_iter().filter(about).collect()
+    }
+
     /// Where Lobsters keeps the stories under these tags, which commas or spaces part.
     pub fn lobsters(tags: &str) -> String {
         let tags: Vec<&str> = tags
@@ -351,6 +357,39 @@ impl FeedsFile {
             .collect())
     }
 
+    /// The sources the queue is made from: those `[browse] queue` names, or with nothing said,
+    /// every one that keeps to a subject.
+    pub fn queue(&self) -> Result<Vec<Source>, SubsError> {
+        let document = self.document()?;
+        let sources = self.sources()?;
+        let named = document
+            .get("browse")
+            .and_then(|browse| browse.get("queue"))
+            .and_then(Item::as_array);
+        let Some(named) = named else {
+            return Ok(Source::in_queue(sources));
+        };
+        let mut chosen = Vec::new();
+        for name in named.iter().filter_map(|name| name.as_str()) {
+            let name = name.trim().to_lowercase();
+            // A subject stands for all its sources.
+            let fits = |source: &&Source| {
+                source.name == name || source.topic.as_deref() == Some(name.as_str())
+            };
+            let found: Vec<Source> = sources.iter().filter(fits).cloned().collect();
+            if found.is_empty() {
+                let what = format!("[browse] queue names {name}, which is no source or subject");
+                return Err(SubsError::Toml(self.name(), what));
+            }
+            for source in found {
+                if chosen.iter().all(|had: &Source| had.name != source.name) {
+                    chosen.push(source);
+                }
+            }
+        }
+        Ok(chosen)
+    }
+
     /// Writes a feed's level into its entry, the first whose address is one of these, or takes
     /// the line out for the usual level. False when the file has no such entry.
     pub fn set_level(&self, urls: &[&str], level: Level) -> Result<bool, SubsError> {
@@ -576,6 +615,22 @@ mod tests {
         );
         assert!(sources.iter().any(|source| source.name == "aeon"));
         assert_eq!(file.muted().unwrap(), ["trump", "White House"]);
+    }
+
+    #[test]
+    fn the_queue_is_the_subjects_or_what_is_named() {
+        let usual = file("queue-usual", Some("[[feed]]\nurl = \"a.example\"\n"));
+        let queue = usual.queue().unwrap();
+        assert!(queue.iter().all(|source| source.topic.is_some()));
+        assert!(queue.iter().any(|source| source.name == "aeon"));
+        let named = file(
+            "queue-named",
+            Some("[browse]\nqueue = [\"Jewish\", \"hn\", \"lehrhaus\"]\n"),
+        );
+        let names: Vec<String> = named.queue().unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["lehrhaus", "jrb", "hn"]);
+        let wrong = file("queue-wrong", Some("[browse]\nqueue = [\"nowhere\"]\n"));
+        assert!(wrong.queue().is_err());
     }
 
     #[test]

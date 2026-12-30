@@ -121,6 +121,9 @@ pub const SHELF_FROM: f64 = 3.0;
 /// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries.
 pub const SUMMARY_FEED: usize = 1500;
 
+/// How long an opened link is remembered, in seconds: a year.
+const OPENED_KEPT: i64 = 365 * 24 * 60 * 60;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS feeds (
     id            INTEGER PRIMARY KEY,
@@ -153,6 +156,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS posts_unindex AFTER DELETE ON posts BEGIN
     DELETE FROM posts_fts WHERE rowid = old.id;
 END;
+CREATE TABLE IF NOT EXISTS opened (
+    url TEXT PRIMARY KEY,
+    at  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -580,6 +587,28 @@ impl Store {
             params![name, value],
         )?;
         Ok(())
+    }
+
+    /// Notes that a link from a source was opened, so the queue doesn't offer it again. What
+    /// was opened long ago is forgotten: no source still lists it.
+    pub fn set_opened(&self, url: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO opened (url, at) VALUES (?1, ?2)
+             ON CONFLICT (url) DO UPDATE SET at = excluded.at",
+            params![url, now],
+        )?;
+        self.conn
+            .execute("DELETE FROM opened WHERE at < ?1", [now - OPENED_KEPT])?;
+        Ok(())
+    }
+
+    /// The links from sources that have been opened.
+    pub fn opened(&self) -> Result<std::collections::HashSet<String>> {
+        let mut statement = self.conn.prepare("SELECT url FROM opened")?;
+        let urls = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(urls)
     }
 
     pub fn set_position(&self, post_id: i64, position: f64) -> Result<()> {

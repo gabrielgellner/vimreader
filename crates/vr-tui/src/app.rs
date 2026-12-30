@@ -22,7 +22,7 @@ use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile, Source, is_muted};
 
 use crate::graphics;
-use crate::jobs::{Done, Jobs};
+use crate::jobs::{Done, Jobs, QUEUE};
 use crate::jump::Jump;
 use crate::layout::{Pictures, Target, fit, lay_out, wrap};
 use crate::picker::{Item, Picker};
@@ -73,6 +73,10 @@ const HELP: &[(&str, &str)] = &[
     (
         ":browse hn",
         "look through Hacker News, another source, or any site: nothing is subscribed",
+    ),
+    (
+        ":queue",
+        "the newest from each source that keeps to a subject, less what's muted or was opened",
     ),
     (
         ":browse",
@@ -964,6 +968,26 @@ impl App {
                                 gone => self.status = format!("{gone} muted"),
                             }
                         }
+                        // The queue is for what's new to the reader: not what was opened
+                        // from a source before, nor what a subscription brings anyway.
+                        if input == QUEUE {
+                            let opened = self.store.opened()?;
+                            let mine: HashSet<String> = self
+                                .feeds
+                                .iter()
+                                .flat_map(|feed| {
+                                    let site = feed.feed.site_url.as_deref();
+                                    [Some(feed.feed.url.as_str()), site]
+                                })
+                                .flatten()
+                                .map(host_of)
+                                .collect();
+                            fetched.posts.retain(|post| {
+                                post.url.as_deref().is_none_or(|url| {
+                                    !opened.contains(url) && !mine.contains(&host_of(url))
+                                })
+                            });
+                        }
                         let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
                         // What was being read is put by, with the way back from it, for q in
                         // the list to come back to.
@@ -1702,7 +1726,17 @@ impl App {
             detail: "Space f".to_string(),
             pick: Pick::Blogs,
         };
-        let items = here.into_iter().chain(sources).chain([blogs]).collect();
+        let queue = Item {
+            label: "For you".to_string(),
+            detail: "the newest from each subject, as one list".to_string(),
+            pick: Pick::Queue,
+        };
+        let items = here
+            .into_iter()
+            .chain([queue])
+            .chain(sources)
+            .chain([blogs])
+            .collect();
         self.picker = Some(Picker::new("Browse", items));
     }
 
@@ -1787,6 +1821,7 @@ impl App {
                         self.status = format!("fetching {}", title.as_deref().unwrap_or(&address));
                         self.jobs.browse(title, address);
                     }
+                    Some(Pick::Queue) => self.browse_queue(),
                     Some(Pick::Blogs) => {
                         if let Err(error) = self.find_blog() {
                             self.status = error.to_string();
@@ -1796,6 +1831,33 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Notes a link from a source as opened. Failing to is no reason not to open it.
+    fn store_opened(&mut self, address: &str) {
+        if let Err(error) = self.store.set_opened(address, self.now) {
+            self.status = error.to_string();
+        }
+    }
+
+    /// Fetches the queue: the newest from each source that keeps to a subject, or from those
+    /// the file names, as one list.
+    fn browse_queue(&mut self) {
+        let sources = match &self.feeds_file {
+            Some(file) => file.queue(),
+            None => Ok(Source::in_queue(Source::usual())),
+        };
+        match sources {
+            Ok(sources) if sources.is_empty() => {
+                self.status = "the queue has no sources".to_string();
+            }
+            Ok(sources) => {
+                self.status = format!("fetching the newest from {} sources", sources.len());
+                self.jobs
+                    .queue(sources.into_iter().map(|source| source.url).collect());
+            }
+            Err(error) => self.status = error.to_string(),
         }
     }
 
@@ -1812,6 +1874,9 @@ impl App {
             return;
         };
         let asked = what.trim().to_lowercase();
+        if asked == QUEUE {
+            return self.browse_queue();
+        }
         let named = sources.iter().find(|source| source.name == asked);
         let begun = sources
             .iter()
@@ -1858,12 +1923,16 @@ impl App {
                 // Read here, from its own page. q comes back to the list.
                 Some(address) => {
                     browsing.seen.insert(at);
+                    self.store_opened(&address);
                     self.open_page(address);
                 }
                 None => self.status = "it has no address".to_string(),
             },
             (None, KeyCode::Char('o')) => {
                 browsing.seen.insert(at);
+                if let Some(address) = &address {
+                    self.store_opened(address);
+                }
                 self.browse(address);
             }
             (None, KeyCode::Char('y')) => self.copy(address),
@@ -1874,6 +1943,7 @@ impl App {
                     self.jobs.find(address);
                 }
             }
+            (None, KeyCode::Char('r')) if browsing.input == QUEUE => self.browse_queue(),
             (None, KeyCode::Char('r')) => {
                 let (title, input) = (browsing.title.clone(), browsing.input.clone());
                 self.status = format!("fetching {title}");
@@ -2472,6 +2542,7 @@ impl App {
             "search" | "s" | "grep" => self.search(argument)?,
             "browse" | "b" => self.browse_source(argument),
             "hn" => self.browse_source("hn"),
+            "queue" => self.browse_queue(),
             "blogs" => self.find_blog()?,
             "add" => {
                 // With no address: the link under the cursor, or the page a link led to.
@@ -2861,6 +2932,8 @@ enum Pick {
     Browse(Option<String>, String),
     /// Open the list of blogs to choose one from.
     Blogs,
+    /// Fetch the queue.
+    Queue,
 }
 
 /// A source being looked through: what its feed has now, each a link to someone's page.
@@ -2916,8 +2989,11 @@ impl Browsing {
                 true => theme::read(),
                 false => Style::new(),
             };
+            // Padded by what it takes on screen: a wide letter is two columns.
+            let shown = fit(&item.title, room);
+            let pad = " ".repeat(room.saturating_sub(shown.width()));
             let mut line = Line::from(vec![
-                Span::styled(format!("{:room$}", fit(&item.title, room)), title),
+                Span::styled(format!("{shown}{pad}"), title),
                 Span::styled(right, theme::faint()),
             ]);
             if index == self.cursor {
@@ -4317,6 +4393,57 @@ mod tests {
         keys(&mut app, "4Gj");
         ctrl(&mut app, 'o');
         assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn the_queue_leaves_out_what_was_opened_and_what_is_subscribed_to() {
+        let mut app = app();
+        let link = |name: &str, site: &str| NewPost {
+            url: Some(format!("https://{site}/{name}")),
+            ..post(name, name, 1, "")
+        };
+        let queue = |app: &App| {
+            let posts = vec![
+                link("one", "new.example"),
+                link("two", "other.example"),
+                link("three", "busy.example"),
+            ];
+            let done = Done::Browsed {
+                title: Some("For you".into()),
+                input: QUEUE.into(),
+                result: Ok((
+                    String::new(),
+                    Fetched {
+                        posts,
+                        ..Default::default()
+                    },
+                )),
+            };
+            app.jobs.done_sender().send(done).unwrap();
+        };
+        let titles = |app: &App| -> Vec<String> {
+            let items = &app.browsing.as_ref().unwrap().items;
+            items.iter().map(|item| item.title.clone()).collect()
+        };
+        queue(&app);
+        while app.browsing.is_none() {
+            app.tick().unwrap();
+        }
+        // Busy is subscribed to, so its link isn't news.
+        assert_eq!(titles(&app), ["one", "two"]);
+        // The first is opened, and the queue fetched again no longer has it.
+        keys(&mut app, "\nq");
+        assert!(app.reader.is_none());
+        app.browsing = None;
+        queue(&app);
+        while app.browsing.is_none() {
+            app.tick().unwrap();
+        }
+        assert_eq!(titles(&app), ["two"]);
+        // The picker offers it first.
+        keys(&mut app, "q bfor y");
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains("For you"), "{shown}");
     }
 
     #[test]
