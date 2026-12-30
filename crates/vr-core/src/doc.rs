@@ -1,7 +1,9 @@
 //! A post's HTML as the few kinds of block a reader lays out. Text is kept as runs with a style
 //! and perhaps a link, with white space already collapsed, so laying out is only wrapping.
 
-use ego_tree::NodeRef;
+use std::collections::HashMap;
+
+use ego_tree::{NodeId, NodeRef};
 use scraper::{Html, Node};
 use url::Url;
 
@@ -20,6 +22,8 @@ pub struct Inline {
     pub style: Style,
     /// An index into [`Doc::links`].
     pub link: Option<usize>,
+    /// An index into [`Doc::notes`], when the run is the mark of a footnote.
+    pub note: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,24 +52,155 @@ pub enum Block {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Doc {
     pub blocks: Vec<Block>,
-    /// Where each link goes, in the order they appear.
+    /// Where each link goes, in the order they appear, those of the notes among them.
     pub links: Vec<String>,
+    /// The footnotes that are cited in the text, taken out of it: each is shown where it's
+    /// cited. A note nothing cites stays in the blocks where the post has it.
+    pub notes: Vec<Vec<Block>>,
 }
 
 /// Reads a post's HTML. `base` is the post's own address, which relative links are taken from.
 pub fn parse(html: &str, base: Option<&str>) -> Doc {
     let tree = Html::parse_fragment(html);
+    let cited = Cited::find(&tree);
     let mut reader = Reader {
         base: base.and_then(|base| Url::parse(base).ok()),
         links: Vec::new(),
+        cited: &cited,
+        in_note: false,
     };
     let mut flow = Flow::default();
     reader.walk(tree.tree.root(), &mut flow, Style::default(), None);
     flow.flush();
-    Doc {
-        blocks: flow.blocks,
-        links: reader.links,
+    let mut blocks = flow.blocks;
+    reader.in_note = true;
+    let notes: Vec<Vec<Block>> = cited
+        .notes
+        .iter()
+        .filter_map(|&id| tree.tree.get(id))
+        .map(|note| reader.inner(note, Style::default(), None))
+        .collect();
+    if !notes.is_empty() {
+        // What's left of where the notes were: the rule over them, and their heading.
+        while let Some(last) = blocks.last() {
+            let heading = match last {
+                Block::Heading { inlines, .. } => inlines.iter().map(|i| &i.text[..]).collect(),
+                _ => String::new(),
+            };
+            let left_over = *last == Block::Rule
+                || matches!(heading.to_lowercase().as_str(), "footnotes" | "notes");
+            if !left_over {
+                break;
+            }
+            blocks.pop();
+        }
     }
+    Doc {
+        blocks,
+        links: reader.links,
+        notes,
+    }
+}
+
+/// The footnotes a post cites: which links are citations, and which elements are the notes.
+#[derive(Default)]
+struct Cited {
+    /// The note each citing link is for, as an index into `notes`.
+    marks: HashMap<NodeId, usize>,
+    notes: Vec<NodeId>,
+}
+
+impl Cited {
+    /// Pairs each link to a place in the page that looks like a footnote's mark with the
+    /// element it points at, across what the common generators write: kramdown and Jekyll,
+    /// Hugo, Pandoc, markdown-it and Ghost, WordPress, Substack. They agree on little but
+    /// that the mark is a link to `#some-id` and the note has that id, or holds what does.
+    fn find(tree: &Html) -> Self {
+        let mut cited = Self::default();
+        let mut ids: HashMap<&str, NodeRef<Node>> = HashMap::new();
+        let mut order: HashMap<NodeId, usize> = HashMap::new();
+        for (at, node) in tree.tree.root().descendants().enumerate() {
+            order.insert(node.id(), at);
+            if let Some(element) = node.value().as_element() {
+                let name = element.attr("name").filter(|_| element.name() == "a");
+                for id in element.id().into_iter().chain(name) {
+                    ids.entry(id).or_insert(node);
+                }
+            }
+        }
+        for node in tree.tree.root().descendants() {
+            let Some(element) = node.value().as_element() else {
+                continue;
+            };
+            let target = element
+                .attr("href")
+                .filter(|_| element.name() == "a")
+                .and_then(|href| href.trim().strip_prefix('#'))
+                .and_then(|id| ids.get(id));
+            let Some(&target) = target else { continue };
+            if !looks_like_a_mark(node) {
+                continue;
+            }
+            // The note is the block the link points at or into.
+            let holds = |name: &str| matches!(name, "li" | "p" | "div" | "dd" | "aside" | "td");
+            let note = std::iter::once(target)
+                .chain(target.ancestors())
+                .find(|node| {
+                    node.value()
+                        .as_element()
+                        .is_some_and(|element| holds(element.name()))
+                });
+            let Some(note) = note else { continue };
+            // A note comes after its mark and doesn't hold it. Anything else is a link back
+            // up from a note, or a table of contents.
+            if order[&note.id()] < order[&node.id()] || node.ancestors().any(|a| a == note) {
+                continue;
+            }
+            let index = match cited.notes.iter().position(|id| *id == note.id()) {
+                Some(index) => index,
+                None => {
+                    cited.notes.push(note.id());
+                    cited.notes.len() - 1
+                }
+            };
+            cited.marks.insert(node.id(), index);
+        }
+        cited
+    }
+
+    /// The note a node is the mark of, when it's a citing link or only wraps one, as a
+    /// `<sup>` does.
+    fn mark(&self, node: NodeRef<Node>) -> Option<usize> {
+        if self.marks.is_empty() {
+            return None;
+        }
+        node.descendants()
+            .find_map(|inner| self.marks.get(&inner.id()).copied())
+    }
+}
+
+/// Whether a link within the page is written as a footnote's mark is: raised, or named a
+/// footnote by its class or role, or nothing but a number or a sign.
+fn looks_like_a_mark(link: NodeRef<Node>) -> bool {
+    let named = |node: NodeRef<Node>| {
+        node.value().as_element().is_some_and(|element| {
+            let has = |attribute| {
+                element.attr(attribute).is_some_and(|value| {
+                    let value = value.to_lowercase();
+                    value.contains("footnote") || value.contains("noteref") || value == "fnref"
+                })
+            };
+            element.name() == "sup" || has("class") || has("role") || has("rel")
+        })
+    };
+    let text = collapsed_text(link);
+    let bare = text.trim_matches(['[', ']', '(', ')']);
+    let sign = !bare.is_empty()
+        && bare.chars().count() <= 3
+        && bare
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '*' | '†' | '‡' | '§'));
+    sign || named(link) || link.parent().is_some_and(named)
 }
 
 /// The text alone, on one line.
@@ -171,15 +306,31 @@ impl Flow {
             return;
         }
         match self.inlines.last_mut() {
-            Some(last) if last.style == style && last.link == link && last.text != "\n" => {
+            Some(last)
+                if last.style == style
+                    && last.link == link
+                    && last.note.is_none()
+                    && last.text != "\n" =>
+            {
                 last.text.push_str(&collapsed);
             }
             _ => self.inlines.push(Inline {
                 text: collapsed,
                 style,
                 link,
+                note: None,
             }),
         }
+    }
+
+    /// The mark of a footnote, as a run of its own.
+    fn mark(&mut self, text: &str, style: Style, note: usize) {
+        self.inlines.push(Inline {
+            text: text.to_string(),
+            style,
+            link: None,
+            note: Some(note),
+        });
     }
 
     fn line_break(&mut self) {
@@ -190,6 +341,7 @@ impl Flow {
                 text: "\n".into(),
                 style: Style::default(),
                 link: None,
+                note: None,
             });
         }
     }
@@ -218,12 +370,15 @@ impl Flow {
     }
 }
 
-struct Reader {
+struct Reader<'a> {
     base: Option<Url>,
     links: Vec<String>,
+    cited: &'a Cited,
+    /// Whether it's a note being read, where a link within the page only leads back up.
+    in_note: bool,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn resolve(&self, href: &str) -> String {
         match &self.base {
             Some(base) => base
@@ -247,6 +402,18 @@ impl Reader {
             let name = element.name();
             match name {
                 _ if is_hidden(name) => {}
+                // A note that's cited is shown where it's cited, and not here.
+                _ if self.cited.notes.contains(&child.id()) => {}
+                "a" | "sup" if !self.in_note && self.cited.mark(child).is_some() => {
+                    let text = collapsed_text(child);
+                    let raised = superscript(&text)
+                        .unwrap_or_else(|| format!("[{}]", text.trim_matches(['[', ']'])));
+                    flow.mark(&raised, style, self.cited.mark(child).unwrap_or(0));
+                }
+                "a" if self.in_note
+                    && element
+                        .attr("href")
+                        .is_some_and(|h| h.trim().starts_with('#')) => {}
                 "br" => flow.line_break(),
                 "hr" => {
                     flow.flush();
@@ -273,6 +440,7 @@ impl Reader {
                     let items: Vec<_> = child
                         .children()
                         .filter(|item| item.value().as_element().is_some_and(|e| e.name() == "li"))
+                        .filter(|item| !self.cited.notes.contains(&item.id()))
                         .map(|item| self.inner(item, style, link))
                         .filter(|blocks| !blocks.is_empty())
                         .collect();
@@ -465,7 +633,105 @@ mod tests {
             text: text.into(),
             style: Style::default(),
             link: None,
+            note: None,
         }
+    }
+
+    fn note(text: &str, number: usize) -> Inline {
+        Inline {
+            note: Some(number),
+            ..plain(text)
+        }
+    }
+
+    #[test]
+    fn footnotes_are_paired_with_their_marks_and_taken_out() {
+        // As kramdown writes them, with one note nothing cites.
+        let doc = parse(
+            "<p>Said.<sup id='fnref:1'><a href='#fn:1' class='footnote'>1</a></sup> And \
+             again.<sup id='fnref:2'><a href='#fn:2' class='footnote'>2</a></sup></p>\
+             <div class='footnotes'><ol>\
+             <li id='fn:1'><p>First, with <a href='/x'>a link</a>. \
+             <a href='#fnref:1' class='reversefootnote'>&#8617;</a></p></li>\
+             <li id='fn:2'><p>Second. <a href='#fnref:2'>&#8617;</a></p></li>\
+             <li id='fn:3'><p>Nobody cites this.</p></li></ol></div>",
+            Some("https://a.example/p"),
+        );
+        assert_eq!(
+            doc.blocks,
+            [
+                Block::Paragraph(vec![
+                    plain("Said."),
+                    note("¹", 0),
+                    plain(" And again."),
+                    note("²", 1),
+                ]),
+                Block::List {
+                    ordered: true,
+                    items: vec![vec![Block::Paragraph(vec![plain("Nobody cites this.")])]],
+                },
+            ]
+        );
+        assert_eq!(doc.notes.len(), 2);
+        assert_eq!(
+            doc.notes[0],
+            [Block::Paragraph(vec![
+                plain("First, with "),
+                Inline {
+                    link: Some(0),
+                    ..plain("a link")
+                },
+                plain("."),
+            ])]
+        );
+        assert_eq!(doc.notes[1], [Block::Paragraph(vec![plain("Second.")])]);
+        assert_eq!(doc.links, ["https://a.example/x"]);
+    }
+
+    #[test]
+    fn footnotes_as_substack_and_pandoc_write_them() {
+        let substack = parse(
+            "<p>Claim<a class='footnote-anchor' id='footnote-anchor-1' href='#footnote-1'>1</a>.</p>\
+             <div class='footnote'><a id='footnote-1' href='#footnote-anchor-1' \
+             class='footnote-number'>1</a><div class='footnote-content'><p>Why.</p></div></div>",
+            None,
+        );
+        assert_eq!(
+            substack.blocks,
+            [Block::Paragraph(vec![
+                plain("Claim"),
+                note("¹", 0),
+                plain(".")
+            ])]
+        );
+        assert_eq!(
+            substack.notes,
+            [vec![Block::Paragraph(vec![plain("Why.")])]]
+        );
+
+        let pandoc = parse(
+            "<p>Claim.<a href='#fn1' class='footnote-ref' id='fnref1'><sup>1</sup></a></p>\
+             <section class='footnotes'><hr><ol><li id='fn1'><p>Why.\
+             <a href='#fnref1' class='footnote-back'>↩︎</a></p></li></ol></section>",
+            None,
+        );
+        assert_eq!(
+            pandoc.blocks,
+            [Block::Paragraph(vec![plain("Claim."), note("¹", 0)])],
+            "and the rule over the notes goes with them"
+        );
+        assert_eq!(pandoc.notes, [vec![Block::Paragraph(vec![plain("Why.")])]]);
+    }
+
+    #[test]
+    fn a_link_to_a_heading_is_no_footnote() {
+        let doc = parse(
+            "<p><a href='#part-2'>Part 2</a> and <a href='#nowhere'>1</a></p>\
+             <h2 id='part-2'>Part 2</h2><p>Text.</p>",
+            None,
+        );
+        assert!(doc.notes.is_empty());
+        assert_eq!(doc.blocks.len(), 3);
     }
 
     #[test]
@@ -486,13 +752,15 @@ mod tests {
                             italic: true,
                             ..Style::default()
                         },
-                        link: None
+                        link: None,
+                        note: None,
                     },
                     plain(" three"),
                     Inline {
                         text: "four".into(),
                         style: Style::default(),
-                        link: Some(0)
+                        link: Some(0),
+                        note: None,
                     },
                     plain("."),
                 ]),
@@ -504,7 +772,8 @@ mod tests {
                             bold: true,
                             ..Style::default()
                         },
-                        link: None
+                        link: None,
+                        note: None,
                     },
                 ]),
             ]
