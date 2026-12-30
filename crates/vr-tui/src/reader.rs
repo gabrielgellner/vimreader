@@ -367,7 +367,16 @@ impl Reader {
             return 0.0;
         }
         let (block, offset, length) = self.place_of(self.cursor.0);
+        if block == HEADER {
+            // Still on the title: not begun.
+            return 0.0;
+        }
         block as f64 + (offset as f64 / length as f64).min(0.999)
+    }
+
+    /// Whether the text's end is in the window: it's been read through.
+    pub fn at_end(&self) -> bool {
+        !self.lines.is_empty() && self.top >= self.end_top()
     }
 
     /// How much of the text is above the window's bottom.
