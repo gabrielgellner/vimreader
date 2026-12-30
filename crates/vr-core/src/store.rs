@@ -32,6 +32,7 @@ pub struct Feed {
     /// Whether its posts are read from their own pages, when `feeds.toml` says. When it
     /// doesn't, they are if the feed looks to carry summaries.
     pub full_text: Option<bool>,
+    pub level: Level,
 }
 
 /// A post without its text, for lists.
@@ -61,6 +62,46 @@ pub struct Post {
 
 pub struct Store {
     conn: Connection,
+}
+
+/// How much of a blog reaches the outline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// Above everything else, in a fixed order, with every post shown until it's read.
+    Pinned,
+    /// Sorted by its last post, with its latest few shown.
+    #[default]
+    Normal,
+    /// Under the others, on one line until it's opened.
+    Quiet,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Pinned => "pinned",
+            Level::Normal => "normal",
+            Level::Quiet => "quiet",
+        }
+    }
+
+    /// The level a name is for. Anything else is the usual one.
+    pub fn named(name: &str) -> Self {
+        match name.trim().to_lowercase().as_str() {
+            "pinned" => Level::Pinned,
+            "quiet" => Level::Quiet,
+            _ => Level::Normal,
+        }
+    }
+
+    /// One level up, towards pinned, or one down, towards quiet.
+    pub fn moved(self, up: bool) -> Self {
+        match (self, up) {
+            (Level::Quiet, true) | (Level::Pinned, false) => Level::Normal,
+            (_, true) => Level::Pinned,
+            (_, false) => Level::Quiet,
+        }
+    }
 }
 
 /// A post a search found.
@@ -138,6 +179,7 @@ impl Store {
             ("feeds", "full_text"),
             ("posts", "full_tried"),
             ("posts", "indexed"),
+            ("feeds", "level"),
         ] {
             let there = conn
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -181,7 +223,8 @@ impl Store {
 
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, url, site_url, title, etag, last_modified, last_error, source, full_text
+            "SELECT id, url, site_url, title, etag, last_modified, last_error, source, full_text,
+                    level
              FROM feeds",
         )?;
         let feeds = statement
@@ -198,6 +241,9 @@ impl Store {
                     full_text: row
                         .get::<_, Option<String>>(8)?
                         .map(|choice| choice == "yes"),
+                    level: row
+                        .get::<_, Option<String>>(9)?
+                        .map_or(Level::Normal, |name| Level::named(&name)),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -337,6 +383,14 @@ impl Store {
         self.conn.execute(
             "UPDATE posts SET full_tried = ?2 WHERE id = ?1",
             params![post_id, now.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_level(&self, feed_id: i64, level: Level) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET level = ?2 WHERE id = ?1",
+            params![feed_id, level.name()],
         )?;
         Ok(())
     }

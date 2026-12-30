@@ -18,7 +18,7 @@ use vr_core::dict::{self, Kind, Part};
 use vr_core::doc::{self, Doc, Inline};
 use vr_core::fetch::{Fetched, Outcome};
 use vr_core::opml;
-use vr_core::store::{Feed, Hit, PostHead, Store, StoreError};
+use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile};
 
 use crate::graphics;
@@ -32,6 +32,8 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 /// How many posts an open subscription shows before it's opened all the way.
 const RECENT: usize = 3;
+/// How far down a pinned blog's posts are looked through for ones not yet read.
+const PINNED_MOST: usize = 10;
 /// The widest the outline and a post's text are drawn.
 const OUTLINE_WIDTH: u16 = 100;
 const TEXT_WIDTH: u16 = 76;
@@ -50,6 +52,7 @@ const HELP: &[(&str, &str)] = &[
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
+    ("< >", "the blog a level up, to pinned; down, to quiet"),
     ("m  o", "mark read or not; open in the browser"),
     ("r  /", "fetch every subscription; search, Esc to clear"),
     ("", ""),
@@ -224,6 +227,7 @@ pub fn subscribe(
     let (id, _) = store.add_feed(url, &title, fetched.site_url.as_deref(), source)?;
     if let Some(entry) = entry {
         store.set_full_text(id, entry.full_text)?;
+        store.set_level(id, entry.level)?;
     }
     let new = store.save_fetch(id, fetched, vr_core::now())?;
     Ok((id, title, new))
@@ -252,6 +256,9 @@ pub fn not_subscribed(
         }
         if feed.full_text != entry.full_text {
             store.set_full_text(feed.id, entry.full_text)?;
+        }
+        if feed.level != entry.level {
+            store.set_level(feed.id, entry.level)?;
         }
     }
     Ok(missing)
@@ -457,10 +464,49 @@ impl App {
     }
 
     fn fold(&self, feed: usize) -> Fold {
-        self.folds
-            .get(&self.feeds[feed].feed.id)
-            .copied()
-            .unwrap_or(Fold::Recent)
+        let feed = &self.feeds[feed].feed;
+        // A quiet blog is one line until it's opened.
+        let usual = match feed.level {
+            Level::Quiet => Fold::Closed,
+            _ => Fold::Recent,
+        };
+        self.folds.get(&feed.id).copied().unwrap_or(usual)
+    }
+
+    /// Moves the blog under the cursor a level up, towards pinned, or down, towards quiet,
+    /// at once and with nothing to confirm, and writes it into `feeds.toml`.
+    fn move_level(&mut self, up: bool) -> Result<()> {
+        let Some(feed) = self.feed_under() else {
+            return Ok(());
+        };
+        let feed = self.feeds[feed].feed.clone();
+        let level = feed.level.moved(up);
+        if level == feed.level {
+            self.status = format!("{} is {} already", feed.title, level.name());
+            return Ok(());
+        }
+        self.store.set_level(feed.id, level)?;
+        // Its fold goes back to what the level starts with.
+        self.folds.remove(&feed.id);
+        self.status = format!("{}: {}", feed.title, level.name());
+        let listed = [Some(feed.url.as_str()), feed.source.as_deref()];
+        let listed: Vec<&str> = listed.into_iter().flatten().collect();
+        match self
+            .feeds_file
+            .as_ref()
+            .map(|file| file.set_level(&listed, level))
+        {
+            Some(Err(error)) => self.status = error.to_string(),
+            Some(Ok(false)) => {
+                self.status
+                    .push_str(", here only: feeds.toml doesn't list it");
+            }
+            _ => {}
+        }
+        // The cursor goes with the blog to where it now is.
+        self.reload()?;
+        self.rebuild(Some(Under::Feed(feed.id)));
+        Ok(())
     }
 
     /// Reads the subscriptions and their posts again, and keeps the cursor on what it was on.
@@ -479,12 +525,23 @@ impl App {
                 feed,
             })
             .collect();
-        // The one that published last comes first, and those with nothing yet come last.
+        // Pinned, then the usual, then quiet. The pinned keep a fixed order, by name. Among
+        // the others the one that published last comes first, and those with nothing yet last.
         self.feeds.sort_by(|a, b| {
-            let latest = |view: &FeedView| view.posts.first().map(|post| post.published);
-            latest(b)
-                .cmp(&latest(a))
-                .then_with(|| a.feed.title.cmp(&b.feed.title))
+            let latest = |view: &FeedView| match view.feed.level {
+                Level::Pinned => None,
+                _ => view.posts.first().map(|post| post.published),
+            };
+            a.feed
+                .level
+                .cmp(&b.feed.level)
+                .then_with(|| latest(b).cmp(&latest(a)))
+                .then_with(|| {
+                    a.feed
+                        .title
+                        .to_lowercase()
+                        .cmp(&b.feed.title.to_lowercase())
+                })
         });
         self.rebuild(under);
         Ok(())
@@ -508,11 +565,7 @@ impl App {
 
         self.rows.clear();
         for (index, view) in self.feeds.iter().enumerate() {
-            let fold = self
-                .folds
-                .get(&view.feed.id)
-                .copied()
-                .unwrap_or(Fold::Recent);
+            let fold = self.fold(index);
             let shown: Vec<usize> = if searching && !hit(&view.feed.title) {
                 let hits: Vec<usize> = (0..view.posts.len())
                     .filter(|&post| hit(&format!("{} {}", view.feed.title, view.posts[post].title)))
@@ -522,10 +575,18 @@ impl App {
                 }
                 hits
             } else {
-                let count = match fold {
-                    Fold::Closed => 0,
-                    Fold::Recent => RECENT.min(view.posts.len()),
-                    Fold::All => view.posts.len(),
+                // A pinned blog shows every post down to the last not yet read, among its
+                // newest, and never fewer than another blog shows.
+                let newest = &view.posts[..view.posts.len().min(PINNED_MOST)];
+                let waiting = newest
+                    .iter()
+                    .rposition(|post| !post.read)
+                    .map_or(0, |at| at + 1);
+                let count = match (fold, view.feed.level) {
+                    (Fold::Closed, _) => 0,
+                    (Fold::Recent, Level::Pinned) => waiting.max(RECENT.min(view.posts.len())),
+                    (Fold::Recent, _) => RECENT.min(view.posts.len()),
+                    (Fold::All, _) => view.posts.len(),
                 };
                 (0..count).collect()
             };
@@ -1000,14 +1061,15 @@ impl App {
             .map_or(String::new(), |reader| reader.post.head.id.to_string());
         self.close_reader()?;
         self.store.set_setting("reading", &reading)?;
-        // The folds that aren't as they start, and what the cursor is on.
+        // Every fold that's been set, and what the cursor is on. One set to how blogs usually
+        // start is kept too, as a quiet blog that's been opened isn't as it starts.
         let folds: Vec<String> = self
             .folds
             .iter()
-            .filter_map(|(id, fold)| match fold {
-                Fold::Closed => Some(format!("{id}:closed")),
-                Fold::All => Some(format!("{id}:all")),
-                Fold::Recent => None,
+            .map(|(id, fold)| match fold {
+                Fold::Closed => format!("{id}:closed"),
+                Fold::All => format!("{id}:all"),
+                Fold::Recent => format!("{id}:recent"),
             })
             .collect();
         self.store.set_setting("folds", &folds.join(","))?;
@@ -1031,6 +1093,7 @@ impl App {
             let fold = match fold {
                 "closed" => Fold::Closed,
                 "all" => Fold::All,
+                "recent" => Fold::Recent,
                 _ => continue,
             };
             if let Ok(id) = id.parse() {
@@ -1063,6 +1126,8 @@ impl App {
                     '/' => '?',
                     ';' => ':',
                     '[' => '{',
+                    ',' => '<',
+                    '.' => '>',
                     '4' => '$',
                     '6' => '^',
                     ']' => '}',
@@ -1466,6 +1531,8 @@ impl App {
             (None, KeyCode::Char('J' | '}')) => self.move_feed(true),
             (None, KeyCode::Char('K' | '{')) => self.move_feed(false),
             (None, KeyCode::Char('G')) => self.move_to(usize::MAX),
+            (None, KeyCode::Char('<')) => self.move_level(true)?,
+            (None, KeyCode::Char('>')) => self.move_level(false)?,
             (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
                 match self.rows.get(self.cursor) {
                     Some(&Row::Post(feed, post)) => {
@@ -1873,9 +1940,15 @@ impl App {
                     (None, None) => ("—".to_string(), theme::faint()),
                 };
                 let room = width.saturating_sub(2 + when.width() + 1);
+                // A pinned blog's mark is in the accent, and a quiet blog's name is faint.
+                let (mark_style, title_style) = match view.feed.level {
+                    Level::Pinned => (Style::new().fg(theme::ACCENT), theme::feed()),
+                    Level::Normal => (theme::faint(), theme::feed()),
+                    Level::Quiet => (theme::faint(), theme::faint()),
+                };
                 Line::from(vec![
-                    Span::styled(mark, theme::faint()),
-                    Span::styled(fit(&view.feed.title, room), theme::feed()),
+                    Span::styled(mark, mark_style),
+                    Span::styled(fit(&view.feed.title, room), title_style),
                     Span::styled(format!(" {when}"), when_style),
                 ])
             }
@@ -2389,6 +2462,7 @@ mod tests {
             url: "quiet.example".into(),
             title: None,
             full_text: None,
+            level: Level::Normal,
         };
         subscribe(
             &mut store,
@@ -2583,6 +2657,7 @@ mod tests {
                 url: "new.example".into(),
                 title: None,
                 full_text: None,
+                level: Level::Normal,
             }]
         );
     }
@@ -3210,6 +3285,91 @@ mod tests {
         assert_eq!(screen(&mut app)[7].trim(), "After.");
         keys(&mut app, "jza");
         assert_eq!(app.status, "nothing on this line opens");
+    }
+
+    #[test]
+    fn a_blog_s_level_places_it_and_is_kept_in_the_file() {
+        let folder = std::env::temp_dir().join(format!("vimreader-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = FeedsFile::new(folder.join("feeds.toml"));
+        let mut store = Store::in_memory().unwrap();
+        for (name, newest) in [("alpha", 30), ("bravo", 10), ("charlie", 20)] {
+            let fetched = Fetched {
+                title: Some(name.into()),
+                posts: (0..5)
+                    .map(|n| {
+                        post(
+                            &format!("{name}{n}"),
+                            &format!("{name} {n}"),
+                            newest + n,
+                            "<p>x</p>",
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let url = format!("https://{name}.example/feed");
+            subscribe(&mut store, &url, &fetched, None).unwrap();
+            file.add(&url, None).unwrap();
+        }
+        let mut app = App::new(store, Jobs::new())
+            .unwrap()
+            .with_feeds_file(file.clone());
+        let blogs = |app: &mut App| -> Vec<String> {
+            let shown = screen(app);
+            let marked = shown
+                .iter()
+                .filter(|line| line.contains('▾') || line.contains('▸'));
+            marked
+                .map(|line| {
+                    line.split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        };
+        // By the last post: bravo, charlie, alpha.
+        assert_eq!(blogs(&mut app), ["▾ bravo", "▾ charlie", "▾ alpha"]);
+        // Alpha pinned goes to the top, and shows every post not read.
+        keys(&mut app, "G<");
+        assert_eq!(app.status, "alpha: pinned");
+        assert_eq!(blogs(&mut app), ["▾ alpha", "▾ bravo", "▾ charlie"]);
+        assert_eq!(
+            app.rows[app.cursor],
+            Row::Feed(0),
+            "the cursor goes with it"
+        );
+        assert_eq!(
+            app.rows
+                .iter()
+                .filter(|row| matches!(row, Row::Post(0, _)))
+                .count(),
+            5
+        );
+        // Bravo quiet goes to the bottom, on one line.
+        keys(&mut app, "J>");
+        assert_eq!(blogs(&mut app), ["▾ alpha", "▾ charlie", "▸ bravo"]);
+        keys(&mut app, ">");
+        assert_eq!(app.status, "bravo is quiet already");
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert!(
+            text.contains("alpha.example/feed\"\nlevel = \"pinned\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("bravo.example/feed\"\nlevel = \"quiet\""),
+            "{text}"
+        );
+        // And the file says it to a database that has forgotten.
+        app.store
+            .set_level(app.feeds[0].feed.id, Level::Normal)
+            .unwrap();
+        not_subscribed(&app.store, &file).unwrap();
+        let feeds = app.store.feeds().unwrap();
+        let alpha = feeds.iter().find(|feed| feed.title == "alpha").unwrap();
+        assert_eq!(alpha.level, Level::Pinned);
     }
 
     #[test]

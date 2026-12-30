@@ -12,6 +12,10 @@ Home is an outline: every subscription, the one that published last on top, with
 folded under it. There are no unread counts and no flat list of everything. A post that has been
 read dims and stays where it is.
 
+Each blog has a level, moved with `<` and `>` on it: *pinned* blogs are above the rest in a fixed
+order, with every post shown until it's read; *quiet* ones are under the rest, on one line each
+until opened.
+
 ```sh
 just run add dynomight.net        # a site or its feed; the feed is found from the page
 just run import subscriptions.opml
@@ -32,6 +36,7 @@ title = "Simon Willison"     # shown in place of the feed's own title
 [[feed]]
 url = "theangrygm.com"
 full_text = true             # read its posts from their own pages; false for never
+level = "pinned"             # or "quiet"; < and > in the outline write this
 ```
 
 Whatever it lists that isn't subscribed to yet is subscribed to at start, on `:sync`, and by

@@ -11,6 +11,7 @@
 //! [[feed]]
 //! url = "theangrygm.com"
 //! full_text = true             # read its posts from their own pages; false for never
+//! level = "pinned"             # above the rest, every post shown until read; or "quiet"
 //! ```
 //!
 //! The program subscribes to whatever the file lists that the database doesn't have, so a fresh
@@ -21,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, value};
 
+use crate::store::Level;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The address as written: a site or a feed.
@@ -29,6 +32,9 @@ pub struct Entry {
     /// Whether to read its posts from their own pages, when the file says: `true` for a feed
     /// of summaries the program takes for whole posts, `false` for the other mistake.
     pub full_text: Option<bool>,
+    /// How much of it reaches the outline: `"pinned"` or `"quiet"`, and the usual when the
+    /// file doesn't say.
+    pub level: Level,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,9 +121,36 @@ impl FeedsFile {
                     url: url.to_string(),
                     title: text("title").map(str::to_string),
                     full_text: table.get("full_text").and_then(Item::as_bool),
+                    level: text("level").map_or(Level::Normal, Level::named),
                 })
             })
             .collect()
+    }
+
+    /// Writes a feed's level into its entry, the first whose address is one of these, or takes
+    /// the line out for the usual level. False when the file has no such entry.
+    pub fn set_level(&self, urls: &[&str], level: Level) -> Result<bool, SubsError> {
+        let mut document = self.document()?;
+        let entry = document
+            .get_mut("feed")
+            .and_then(Item::as_array_of_tables_mut)
+            .and_then(|feeds| {
+                feeds.iter_mut().find(|table| {
+                    let url = table.get("url").and_then(Item::as_str);
+                    url.is_some_and(|url| urls.contains(&url.trim()))
+                })
+            });
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        match level {
+            Level::Normal => {
+                entry.remove("level");
+            }
+            level => entry["level"] = value(level.name()),
+        }
+        self.write(&document)?;
+        Ok(true)
     }
 
     /// Lists a feed, at the end, unless an entry with that address is there. True when it was
@@ -235,6 +268,36 @@ mod tests {
     }
 
     #[test]
+    fn a_level_is_read_written_and_taken_out() {
+        let file = file(
+            "level",
+            Some(
+                "# mine\n[[feed]]\nurl = \"a.example\"\n\n[[feed]]\nurl = \"b.example\" # b\nlevel = \"quiet\"\n",
+            ),
+        );
+        let levels = |file: &FeedsFile| -> Vec<Level> {
+            file.read()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.level)
+                .collect()
+        };
+        assert_eq!(levels(&file), [Level::Normal, Level::Quiet]);
+        assert!(
+            file.set_level(&["https://a.example/feed", "a.example"], Level::Pinned)
+                .unwrap()
+        );
+        assert!(file.set_level(&["b.example"], Level::Normal).unwrap());
+        assert!(!file.set_level(&["c.example"], Level::Quiet).unwrap());
+        assert_eq!(levels(&file), [Level::Pinned, Level::Normal]);
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert_eq!(
+            text,
+            "# mine\n[[feed]]\nurl = \"a.example\"\nlevel = \"pinned\"\n\n[[feed]]\nurl = \"b.example\" # b\n"
+        );
+    }
+
+    #[test]
     fn reads_what_is_listed() {
         let file = file(
             "reads",
@@ -249,11 +312,13 @@ mod tests {
                     url: "dynomight.net".into(),
                     title: None,
                     full_text: None,
+                    level: Level::Normal,
                 },
                 Entry {
                     url: "https://a.example/feed".into(),
                     title: Some("A".into()),
                     full_text: None,
+                    level: Level::Normal,
                 },
             ]
         );
