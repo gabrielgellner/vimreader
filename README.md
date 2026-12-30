@@ -48,6 +48,11 @@ Whatever it lists that isn't subscribed to yet is subscribed to at start, on `:s
 edit the file, keeping its comments, and so do `vimreader add` and `vimreader remove` (which takes
 an address or part of a title). Taking a line out of the file by hand doesn't unsubscribe.
 
+A WordPress site that keeps its feed from the reader may still hand out its posts whole, at
+`/wp-json/wp/v2/posts`; `add` falls back to that, and the address can be given outright. Videos and
+recordings are left out of every subscription: a post that is a player with under 200 words beside
+it, and on WordPress whatever the site files as video or podcast, or a stub of under 40 words.
+
 ## Reading
 
 A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`, `C-d C-u`.

@@ -65,6 +65,15 @@ const BODY_LIMIT: u64 = 20 * 1024 * 1024;
 const FEEDS: &str = "application/atom+xml, application/rss+xml, application/feed+json, \
                      application/xml;q=0.9, text/html;q=0.8, */*;q=0.5";
 /// Where a site's feed often is when its pages don't say.
+/// Where a WordPress site hands out its posts whole, for a site whose feed can't be had. It asks
+/// for no more of each post than is read here.
+const WORDPRESS: &str = "/wp-json/wp/v2/posts?per_page=20\
+                         &_fields=guid,date_gmt,link,title,content,class_list";
+/// A post with fewer words than this around a video is the video's own post.
+const VIDEO_WORDS: usize = 200;
+/// A WordPress post with fewer words than this has its text somewhere the reader can't get it.
+const STUB_WORDS: usize = 40;
+
 const GUESSES: [&str; 6] = [
     "feed",
     "rss",
@@ -210,6 +219,49 @@ impl Client {
     /// it holds.
     pub fn find(&self, input: &str) -> Result<(String, Fetched), FetchError> {
         let start = normalize(input)?;
+        let (url, mut fetched) = self
+            .find_feed(&start)
+            .or_else(|error| self.wordpress(&start).ok_or(error))?;
+        // WordPress's posts, asked for by their own address, don't say whose they are.
+        if fetched.title.is_none() && url.contains("/wp-json/") {
+            self.name_site(&start, &mut fetched);
+        }
+        Ok((url, fetched))
+    }
+
+    /// A WordPress site's posts, for one that keeps its feed and pages from the reader but not
+    /// these. The site's name is asked for beside them.
+    fn wordpress(&self, site: &Url) -> Option<(String, Fetched)> {
+        let url = site.join(WORDPRESS).ok()?;
+        let page = self
+            .get(url.as_str(), "application/json", None, None)
+            .ok()??;
+        let mut fetched = wordpress_posts(&page.bytes)?;
+        self.name_site(site, &mut fetched);
+        Some((url.to_string(), fetched))
+    }
+
+    /// Asks a WordPress site its name and where its front page is.
+    fn name_site(&self, site: &Url, fetched: &mut Fetched) {
+        let about = site
+            .join("/wp-json/?_fields=name,home")
+            .ok()
+            .and_then(|about| {
+                self.get(about.as_str(), "application/json", None, None)
+                    .ok()?
+            });
+        let about: Option<serde_json::Value> =
+            about.and_then(|page| serde_json::from_slice(&page.bytes).ok());
+        let said = |key: &str| {
+            let value = about.as_ref()?.get(key)?.as_str()?.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        fetched.title = said("name").map(|name| clean_title(&name));
+        fetched.site_url = said("home").or_else(|| site.join("/").ok().map(String::from));
+    }
+
+    fn find_feed(&self, start: &Url) -> Result<(String, Fetched), FetchError> {
+        let start = start.clone();
         let page = self
             .get(start.as_str(), FEEDS, None, None)?
             .ok_or(FetchError::NoFeed(start.to_string()))?;
@@ -288,6 +340,12 @@ pub fn discover(html: &str, base: &Url) -> Vec<Url> {
 /// Reads RSS, Atom or JSON Feed. `url` is where it came from, which relative links are taken
 /// from.
 pub fn parse_feed(bytes: &[u8], url: &str) -> Result<Fetched, FetchError> {
+    // A WordPress site's posts are a list, which no feed is.
+    if bytes.trim_ascii_start().starts_with(b"[")
+        && let Some(fetched) = wordpress_posts(bytes)
+    {
+        return Ok(fetched);
+    }
     let feed = feed_rs::parser::Builder::new()
         .base_uri(Some(url))
         .build()
@@ -335,6 +393,7 @@ pub fn parse_feed(bytes: &[u8], url: &str) -> Result<Fetched, FetchError> {
                 html,
             }
         })
+        .filter(|post: &NewPost| !is_video(&post.html))
         .collect();
     Ok(Fetched {
         title: feed
@@ -346,6 +405,92 @@ pub fn parse_feed(bytes: &[u8], url: &str) -> Result<Fetched, FetchError> {
         etag: None,
         last_modified: None,
     })
+}
+
+/// Whether a post is a video or a recording with a few words beside it, which is nothing to read.
+pub fn is_video(html: &str) -> bool {
+    const PLAYERS: [&str; 4] = ["<iframe", "<video", "<audio", "<embed"];
+    let lower = html.to_ascii_lowercase();
+    PLAYERS.iter().any(|player| lower.contains(player))
+        && doc::plain_text(html).split_whitespace().count() < VIDEO_WORDS
+}
+
+/// The posts a WordPress site hands out, as a feed's. Its videos and recordings are left out, by
+/// what the site files them under, and so are posts with next to no text of their own.
+fn wordpress_posts(bytes: &[u8]) -> Option<Fetched> {
+    const WATCHED: [&str; 8] = [
+        "format-video",
+        "format-audio",
+        "category-video",
+        "category-videos",
+        "category-podcast",
+        "category-podcasts",
+        "category-audio",
+        "tag-video",
+    ];
+    let listed: Vec<serde_json::Value> = serde_json::from_slice(bytes).ok()?;
+    let mut posts = Vec::new();
+    for post in &listed {
+        let rendered = |key: &str| post.get(key)?.get("rendered")?.as_str();
+        let link = post.get("link").and_then(|link| link.as_str());
+        // What isn't a post has neither, and then this isn't WordPress's list.
+        let (Some(html), Some(guid)) = (rendered("content"), rendered("guid").or(link)) else {
+            return None;
+        };
+        let watched = post
+            .get("class_list")
+            .and_then(|classes| classes.as_array())
+            .is_some_and(|classes| {
+                classes
+                    .iter()
+                    .filter_map(|class| class.as_str())
+                    .any(|class| WATCHED.contains(&class))
+            });
+        let words = doc::plain_text(html).split_whitespace().count();
+        if watched || words < STUB_WORDS || is_video(html) {
+            continue;
+        }
+        let title = rendered("title").map(clean_title).unwrap_or_default();
+        posts.push(NewPost {
+            guid: guid.to_string(),
+            url: link.map(str::to_string),
+            title: if title.is_empty() {
+                title_from_text(html)
+            } else {
+                title
+            },
+            author: None,
+            published: post
+                .get("date_gmt")
+                .and_then(|date| date.as_str())
+                .and_then(seconds_of),
+            html: html.to_string(),
+        });
+    }
+    Some(Fetched {
+        posts,
+        ..Fetched::default()
+    })
+}
+
+/// A time as WordPress writes it, `2026-12-30T10:00:47` in UTC, as seconds since 1970.
+fn seconds_of(date: &str) -> Option<i64> {
+    let mut parts = date
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::parse::<i64>);
+    let mut next = || parts.next()?.ok();
+    let (year, month, day) = (next()?, next()?, next()?);
+    let (hour, minute, second) = (next()?, next()?, next()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // The days since 1970 of a date, counting years from March so a leap day ends one.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 /// A title on one line, without the markup some feeds put in theirs.
@@ -446,6 +591,57 @@ mod tests {
             article.contains("https://a.example/other"),
             "links are made whole"
         );
+    }
+
+    #[test]
+    fn a_wordpress_sites_posts() {
+        let long = "word ".repeat(60);
+        let json = format!(
+            r#"[
+              {{"guid": {{"rendered": "https://w.example/?p=1"}}, "date_gmt": "2026-12-30T10:00:47",
+                "link": "https://w.example/one/", "title": {{"rendered": "Jews &#038; the Year"}},
+                "content": {{"rendered": "<p>{long}</p>"}}, "class_list": ["category-life"]}},
+              {{"guid": {{"rendered": "https://w.example/?p=2"}}, "date_gmt": "2026-12-30T10:00:47",
+                "link": "https://w.example/two/", "title": {{"rendered": "Filed as a video"}},
+                "content": {{"rendered": "<p>{long}</p>"}}, "class_list": ["category-video"]}},
+              {{"guid": {{"rendered": "https://w.example/?p=3"}}, "date_gmt": "2026-12-30T10:00:47",
+                "link": "https://w.example/three/", "title": {{"rendered": "A stub"}},
+                "content": {{"rendered": "<p>Only a question.</p>"}}, "class_list": []}},
+              {{"guid": {{"rendered": "https://w.example/?p=4"}}, "date_gmt": "2026-12-30T10:00:47",
+                "link": "https://w.example/four/", "title": {{"rendered": "A player"}},
+                "content": {{"rendered": "<p><iframe src=\"https://v.example/1\"></iframe></p><p>{long}</p>"}},
+                "class_list": []}}
+            ]"#
+        );
+        let fetched = parse_feed(json.as_bytes(), "https://w.example/wp-json/wp/v2/posts").unwrap();
+        assert_eq!(fetched.posts.len(), 1);
+        let post = &fetched.posts[0];
+        assert_eq!(post.title, "Jews & the Year");
+        assert_eq!(post.guid, "https://w.example/?p=1");
+        assert_eq!(post.url.as_deref(), Some("https://w.example/one/"));
+        assert_eq!(post.published, Some(1_798_624_847));
+        // A list of something else is no feed.
+        assert!(parse_feed(br#"[{"name": "x"}]"#, "https://w.example/").is_err());
+    }
+
+    #[test]
+    fn a_time_from_wordpress() {
+        assert_eq!(seconds_of("1970-01-01T00:00:00"), Some(0));
+        assert_eq!(seconds_of("2024-02-29T12:00:00"), Some(1_709_208_000));
+        assert_eq!(seconds_of("2026-13-01T00:00:00"), None);
+        assert_eq!(seconds_of("soon"), None);
+    }
+
+    #[test]
+    fn a_video_is_no_post() {
+        let words = "word ".repeat(300);
+        assert!(is_video(
+            "<p>Watch.</p><iframe src=\"https://v.example/1\"></iframe>"
+        ));
+        assert!(!is_video(&format!(
+            "<iframe src=\"x\"></iframe><p>{words}</p>"
+        )));
+        assert!(!is_video("<p>Short, with nothing to watch.</p>"));
     }
 
     #[test]
