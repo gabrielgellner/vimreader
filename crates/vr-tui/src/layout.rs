@@ -1,19 +1,46 @@
 //! A post's blocks as lines of a given width: paragraphs wrapped at words, quotes behind a bar,
 //! lists hung from their markers, code and tables kept on their own lines.
 
+use std::collections::HashMap;
+
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vr_core::doc::{Block, Doc, Inline};
 
-use crate::theme;
+use crate::{graphics, theme};
 
 type Spans = Vec<Span<'static>>;
 
-pub fn lay_out(doc: &Doc, width: usize) -> Vec<Line<'static>> {
+/// A picture the terminal has, and how many characters it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub id: u32,
+    pub columns: usize,
+    pub rows: usize,
+}
+
+/// The pictures that have arrived, by address.
+pub type Pictures = HashMap<String, Placed>;
+
+/// A post laid out: its lines, and the line each of its top-level blocks starts at.
+pub struct Laid {
+    pub lines: Vec<Line<'static>>,
+    pub starts: Vec<usize>,
+}
+
+pub fn lay_out(doc: &Doc, width: usize, pictures: &Pictures) -> Laid {
     let mut lines = Vec::new();
-    blocks(&mut lines, &doc.blocks, &[], &[], width.max(20), false);
-    lines
+    let mut starts = Vec::new();
+    for block in &doc.blocks {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        starts.push(lines.len());
+        let one = std::slice::from_ref(block);
+        blocks(&mut lines, one, &[], &[], width.max(20), false, pictures);
+    }
+    Laid { lines, starts }
 }
 
 fn width_of(spans: &[Span]) -> usize {
@@ -33,6 +60,7 @@ fn blocks(
     rest: &[Span<'static>],
     width: usize,
     in_item: bool,
+    pictures: &Pictures,
 ) {
     for (index, block) in all.iter().enumerate() {
         let first = if index == 0 { first } else { rest };
@@ -76,6 +104,7 @@ fn blocks(
                     &with_bar(rest),
                     width,
                     false,
+                    pictures,
                 );
             }
             Block::List { ordered, items } => {
@@ -94,7 +123,7 @@ fn blocks(
                         .collect();
                     let item_rest: Spans =
                         rest.iter().cloned().chain([Span::raw(indent)]).collect();
-                    blocks(lines, item, &item_first, &item_rest, width, true);
+                    blocks(lines, item, &item_first, &item_rest, width, true, pictures);
                 }
             }
             Block::Code(code) => {
@@ -102,6 +131,18 @@ fn blocks(
                     let text = text.replace('\t', "    ");
                     let span = Span::styled(format!("  {text}"), Style::new().fg(theme::CODE));
                     lines.push(prefixed(if row == 0 { first } else { rest }, vec![span]));
+                }
+            }
+            Block::Image { src, .. } if pictures.contains_key(src) => {
+                let placed = pictures[src];
+                let columns = placed.columns.min(room);
+                let style = Style::new().fg(graphics::id_color(placed.id));
+                for row in 0..placed.rows {
+                    let spans = vec![
+                        Span::raw(" ".repeat((room - columns) / 2)),
+                        Span::styled(graphics::placeholder_row(row, columns), style),
+                    ];
+                    lines.push(prefixed(if row == 0 { first } else { rest }, spans));
                 }
             }
             Block::Image { alt, .. } => {
@@ -347,7 +388,7 @@ mod tests {
     }
 
     fn laid_out(html: &str, width: usize) -> Vec<String> {
-        text(&lay_out(&doc::parse(html, None), width))
+        text(&lay_out(&doc::parse(html, None), width, &Pictures::new()).lines)
     }
 
     #[test]
@@ -401,6 +442,32 @@ mod tests {
                 "a    │ a long note… "
             ]
         );
+    }
+
+    #[test]
+    fn a_picture_that_has_arrived_takes_its_rows() {
+        let html = "<p>before</p><img src='https://a.example/p.png' alt='A chart'><p>after</p>";
+        let doc = doc::parse(html, None);
+        let waiting = lay_out(&doc, 20, &Pictures::new());
+        assert_eq!(
+            text(&waiting.lines),
+            ["before", "", "▣ A chart", "", "after"]
+        );
+        assert_eq!(waiting.starts, [0, 2, 4]);
+
+        let placed = Placed {
+            id: 9,
+            columns: 4,
+            rows: 2,
+        };
+        let pictures = Pictures::from([("https://a.example/p.png".to_string(), placed)]);
+        let laid = lay_out(&doc, 20, &pictures);
+        assert_eq!(laid.starts, [0, 2, 5]);
+        let row = &laid.lines[3];
+        // In the middle of the column, and coloured with its id.
+        assert_eq!(row.spans[0].content, " ".repeat(8));
+        assert_eq!(row.spans[1].content, graphics::placeholder_row(1, 4));
+        assert_eq!(row.spans[1].style.fg, Some(graphics::id_color(9)));
     }
 
     #[test]
