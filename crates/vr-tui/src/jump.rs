@@ -60,7 +60,13 @@ impl Jump {
     /// Takes the matches for the pattern as it now is, and letters them from the cursor
     /// outwards. A letter that could be the pattern's next character is given to none, so a
     /// key is never both, and a match keeps the letter it had while it can.
-    pub fn set(&mut self, mut matches: Vec<Match>, cursor: (usize, usize)) {
+    pub fn set(&mut self, matches: Vec<Match>, cursor: (usize, usize)) {
+        self.set_among(matches, cursor, &[]);
+    }
+
+    /// As [`Jump::set`], when the pattern is also found out of sight: what follows it there
+    /// could be typed next too, and is no letter either.
+    pub fn set_among(&mut self, mut matches: Vec<Match>, cursor: (usize, usize), all: &[Match]) {
         matches.sort_by_key(|found| {
             (
                 found.line.abs_diff(cursor.0),
@@ -68,7 +74,12 @@ impl Jump {
             )
         });
         let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
-        let taken: Vec<char> = matches.iter().filter_map(|m| m.next).map(lower).collect();
+        let taken: Vec<char> = matches
+            .iter()
+            .chain(all)
+            .filter_map(|m| m.next)
+            .map(lower)
+            .collect();
         let mut free: Vec<char> = LABELS.chars().filter(|c| !taken.contains(c)).collect();
         let before = std::mem::take(&mut self.found);
         let mut found: Vec<(Match, Option<char>)> = matches

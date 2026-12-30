@@ -78,6 +78,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("s", "jump: type what you see, then the letter beside it"),
     (
+        "/  n N",
+        "search the post, with letters to jump by; the next, the previous",
+    ),
+    (
         "zt zz zb",
         "the cursor's line to the window's top, middle, bottom",
     ),
@@ -167,6 +171,8 @@ pub struct App {
     count: Option<usize>,
     /// The jump to text in sight that `s` started, while it's being typed.
     jump: Option<Jump>,
+    /// A search of the post with `/`, while it's being typed.
+    finding: Option<Finding>,
     help: bool,
     /// A word's entry in the dictionary, in a window over the text, and the word last asked of
     /// Wiktionary, whose answer is shown if it's still wanted when it comes.
@@ -360,6 +366,7 @@ impl App {
             relative: false,
             count: None,
             jump: None,
+            finding: None,
             help: false,
             lookup: None,
             asking: None,
@@ -1019,6 +1026,10 @@ impl App {
             self.key_in_jump(code);
             return Ok(());
         }
+        if self.finding.is_some() {
+            self.key_in_find(code);
+            return Ok(());
+        }
         // A count: digits before a key, where 0 is one only after another.
         if let KeyCode::Char(digit) = code
             && let Some(value) = digit.to_digit(10)
@@ -1163,6 +1174,52 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    /// A key while a search of the post is being typed. The cursor goes to the next match as
+    /// each character is typed, and the matches in sight have letters beside them as in a
+    /// jump: a letter goes to its match, Enter stays at the one the cursor is on, and Esc goes
+    /// back to where the search started.
+    fn key_in_find(&mut self, code: KeyCode) {
+        let (Some(finding), Some(reader)) = (&mut self.finding, &mut self.reader) else {
+            self.finding = None;
+            return;
+        };
+        let jump = &mut finding.jump;
+        match code {
+            KeyCode::Enter => {
+                self.finding = None;
+                return;
+            }
+            KeyCode::Char(c) if jump.labelled(c).is_some() => {
+                if let Some(found) = jump.labelled(c) {
+                    reader.put(found.line, found.start);
+                }
+                self.finding = None;
+                return;
+            }
+            KeyCode::Char(c) => jump.pattern.push(c),
+            KeyCode::Backspace if !jump.pattern.is_empty() => {
+                jump.pattern.pop();
+            }
+            _ => {
+                // Given up: as it was before the search.
+                reader.search = finding.before.take();
+                reader.put(finding.origin.0, finding.origin.1);
+                reader.top = finding.top;
+                self.finding = None;
+                return;
+            }
+        }
+        reader.search = Some(jump.pattern.clone()).filter(|pattern| !pattern.is_empty());
+        reader.put(finding.origin.0, finding.origin.1);
+        reader.top = finding.top;
+        reader.scroll(0);
+        if reader.go_found(finding.origin, true, true).is_none() && reader.search.is_some() {
+            self.status = format!("nothing in the post has “{}”", jump.pattern);
+        }
+        let all = reader.find_all(&jump.pattern);
+        jump.set_among(reader.find(&jump.pattern), reader.cursor, &all);
     }
 
     /// A key while a jump is being typed: a letter beside a match goes to it, Enter to the
@@ -1333,6 +1390,28 @@ impl App {
             (None, KeyCode::PageUp) => reader.page(1 - page),
             (None, KeyCode::Char('G')) => reader.go_bottom(),
             (None, KeyCode::Char('s')) => self.jump = Some(Jump::default()),
+            (None, KeyCode::Char('/')) => {
+                self.finding = Some(Finding {
+                    jump: Jump::default(),
+                    origin: reader.cursor,
+                    top: reader.top,
+                    before: reader.search.clone(),
+                });
+            }
+            (None, KeyCode::Char(c @ ('n' | 'N'))) => {
+                self.status = match reader.go_found(reader.cursor, c == 'n', false) {
+                    Some((which, of)) => {
+                        format!(
+                            "/{}  {which} of {of}",
+                            reader.search.as_deref().unwrap_or("")
+                        )
+                    }
+                    None if reader.search.is_some() => "nothing in the post has that".to_string(),
+                    None => "nothing searched for yet: / searches the post".to_string(),
+                };
+            }
+            // Esc puts a search away before it leaves the post.
+            (None, KeyCode::Esc) if reader.search.is_some() => reader.search = None,
             (None, KeyCode::Char('K')) => match reader.word() {
                 Some(word) => match dict::system(&word) {
                     Some(parts) => self.lookup = Some(Lookup::new(word, parts)),
@@ -1657,11 +1736,16 @@ impl App {
             ..column
         };
         frame.render_widget(Paragraph::new(numbers), beside);
+        if let Some(pattern) = &reader.search {
+            let labels = self.finding.as_ref().map(|finding| &finding.jump);
+            draw_found(frame, column, reader, pattern, labels);
+        }
         if let Some(jump) = &self.jump {
             draw_jump(frame, column, reader.top, jump);
         }
         // A window over the text hides the cursor with it.
-        let covered = self.help || self.lookup.is_some() || self.jump.is_some();
+        let covered =
+            self.help || self.lookup.is_some() || self.jump.is_some() || self.finding.is_some();
         if let Some((across, down)) = reader.cursor_in_window().filter(|_| !covered) {
             let across = across.min(column.width.saturating_sub(1));
             frame.set_cursor_position(Position::new(column.x + across, column.y + down));
@@ -1672,6 +1756,10 @@ impl App {
         let (left, cursor) = match &self.mode {
             Mode::Command(line) => (format!(":{line}"), true),
             Mode::Search => (format!("/{}", self.filter), true),
+            Mode::Normal if self.finding.is_some() => {
+                let pattern = self.finding.as_ref().map_or("", |f| &f.jump.pattern);
+                (format!("/{pattern}"), true)
+            }
             Mode::Normal if self.jump.is_some() => {
                 let pattern = self.jump.as_ref().map_or("", |jump| &jump.pattern);
                 (format!("s {pattern}"), true)
@@ -1728,7 +1816,7 @@ impl App {
 fn repeats(code: KeyCode, control: bool) -> bool {
     match code {
         KeyCode::Char(c) if control => "dufbeyoi".contains(c),
-        KeyCode::Char(c) => "hjklwbeWBEJK{} ".contains(c),
+        KeyCode::Char(c) => "hjklwbeWBEJK{} nN".contains(c),
         other => matches!(
             other,
             KeyCode::Up
@@ -1740,6 +1828,54 @@ fn repeats(code: KeyCode, control: bool) -> bool {
                 | KeyCode::PageUp
                 | KeyCode::PageDown
         ),
+    }
+}
+
+/// A search of the post while it's typed: the letters beside what's in sight, and where to go
+/// back to if it's given up.
+struct Finding {
+    jump: Jump,
+    origin: (usize, usize),
+    top: usize,
+    /// What was searched for before, which comes back if this is given up.
+    before: Option<String>,
+}
+
+/// Lights the places in the window that the search found, the one under the cursor most, and
+/// while the search is typed puts a letter beside each.
+fn draw_found(
+    frame: &mut Frame,
+    column: Rect,
+    reader: &Reader,
+    pattern: &str,
+    labels: Option<&Jump>,
+) {
+    let buffer = frame.buffer_mut();
+    let label = Style::new()
+        .fg(theme::BASE)
+        .bg(theme::GREEN)
+        .add_modifier(Modifier::BOLD);
+    for found in reader.find(pattern) {
+        let y = column.y + (found.line - reader.top) as u16;
+        let here = (found.line, found.start) == reader.cursor;
+        let style = match here {
+            true => Style::new().fg(theme::MANTLE).bg(theme::SKY),
+            false => Style::new().bg(theme::FOUND),
+        };
+        for across in found.start..found.after.min(column.width as usize) {
+            buffer[(column.x + across as u16, y)].set_style(style);
+        }
+        let letter = labels.and_then(|jump| {
+            let given = jump.found.iter().find(|(given, _)| *given == found);
+            given.and_then(|&(_, letter)| letter)
+        });
+        if let Some(letter) = letter
+            && found.after < column.width as usize
+        {
+            buffer[(column.x + found.after as u16, y)]
+                .set_char(letter)
+                .set_style(label);
+        }
     }
 }
 
@@ -2644,6 +2780,48 @@ mod tests {
         keys(&mut app, "q0\n1");
         assert_eq!(app.status, "fetching https://n.example/x");
         assert!(app.lookup.is_none() && app.back.len() == 1);
+    }
+
+    #[test]
+    fn a_post_is_searched_with_slash_and_n() {
+        let mut app = reading_links();
+        let at = |app: &App| app.reader.as_ref().unwrap().cursor;
+        keys(&mut app, "/th");
+        assert_eq!(
+            at(&app),
+            (3, 4),
+            "the cursor is on the first match as it's typed"
+        );
+        assert!(screen(&mut app).pop().unwrap().starts_with(" /th"));
+        keys(&mut app, "e");
+        let found = app.finding.as_ref().unwrap().jump.found.clone();
+        assert_eq!(found.len(), 3, "the, another, then");
+        // The letter beside "then" goes straight to it.
+        let then = found.iter().find(|(found, _)| found.start == 31).unwrap();
+        keys(&mut app, &then.1.unwrap().to_string());
+        assert!(app.finding.is_none());
+        assert_eq!(at(&app), (3, 31));
+        keys(&mut app, "n");
+        assert_eq!(at(&app), (3, 4), "round to the first");
+        assert_eq!(app.status, "/the  1 of 3");
+        keys(&mut app, "2n");
+        assert_eq!(at(&app), (3, 31));
+        keys(&mut app, "N");
+        assert_eq!(at(&app), (3, 25));
+
+        // Given up, a search leaves the cursor and the last search as they were.
+        keys(&mut app, "/stop");
+        assert_eq!(at(&app), (4, 0));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(at(&app), (3, 25));
+        assert_eq!(app.reader.as_ref().unwrap().search.as_deref(), Some("the"));
+        // Esc puts the search away, and then leaves the post.
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.reader.as_ref().unwrap().search.is_none());
+        keys(&mut app, "/zebra\n");
+        assert_eq!(at(&app), (3, 25));
     }
 
     #[test]
