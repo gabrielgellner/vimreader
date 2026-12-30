@@ -12,6 +12,10 @@
 //! url = "theangrygm.com"
 //! full_text = true             # read its posts from their own pages; false for never
 //! level = "pinned"             # above the rest, every post shown until read; or "quiet"
+//!
+//! [[source]]                   # somewhere to look through with :browse, not subscribed to
+//! name = "hn"                  # :browse hn. Hacker News and Lobsters are there unasked
+//! url = "https://news.ycombinator.com/rss"
 //! ```
 //!
 //! The program subscribes to whatever the file lists that the database doesn't have, so a fresh
@@ -43,6 +47,31 @@ pub enum SubsError {
     Io(String, std::io::Error),
     #[error("{0}: {1}")]
     Toml(String, String),
+}
+
+/// A place to look through for things to read, and not a subscription: an aggregator's feed.
+/// It's fetched when it's asked for, and nothing of it is kept or put in the outline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// What's typed after `:browse` for it.
+    pub name: String,
+    pub title: String,
+    pub url: String,
+}
+
+impl Source {
+    fn new(name: &str, title: &str, url: &str) -> Self {
+        let (name, title, url) = (name.to_string(), title.to_string(), url.to_string());
+        Self { name, title, url }
+    }
+
+    /// The sources there are with nothing said: the two most looked through.
+    pub fn usual() -> Vec<Source> {
+        vec![
+            Source::new("hn", "Hacker News", "https://news.ycombinator.com/rss"),
+            Source::new("lobsters", "Lobsters", "https://lobste.rs/rss"),
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +154,33 @@ impl FeedsFile {
                 })
             })
             .collect()
+    }
+
+    /// The sources: the file's `[[source]]` entries first, then the usual ones the file
+    /// doesn't name again. An entry with no name is named by its title, in small letters.
+    pub fn sources(&self) -> Result<Vec<Source>, SubsError> {
+        let document = self.document()?;
+        let mut sources = Vec::new();
+        let listed = document.get("source").and_then(Item::as_array_of_tables);
+        for (index, table) in listed.into_iter().flatten().enumerate() {
+            let text = |key: &str| {
+                let value = table.get(key).and_then(Item::as_str).map(str::trim);
+                value.filter(|s| !s.is_empty())
+            };
+            let url = text("url").ok_or_else(|| {
+                let what = format!("[[source]] number {} has no url", index + 1);
+                SubsError::Toml(self.name(), what)
+            })?;
+            let title = text("title").or(text("name")).unwrap_or(url);
+            let name = text("name").map_or_else(|| title.to_lowercase(), str::to_lowercase);
+            sources.push(Source::new(&name, title, url));
+        }
+        for usual in Source::usual() {
+            if sources.iter().all(|source| source.name != usual.name) {
+                sources.push(usual);
+            }
+        }
+        Ok(sources)
     }
 
     /// Writes a feed's level into its entry, the first whose address is one of these, or takes
@@ -294,6 +350,34 @@ mod tests {
         assert_eq!(
             text,
             "# mine\n[[feed]]\nurl = \"a.example\"\nlevel = \"pinned\"\n\n[[feed]]\nurl = \"b.example\" # b\n"
+        );
+    }
+
+    #[test]
+    fn sources_are_the_file_s_and_then_the_usual() {
+        let file = file(
+            "sources",
+            Some(
+                "[[feed]]\nurl = \"a.example\"\n\n[[source]]\ntitle = \"Small Web\"\nurl = \"https://kagi.com/smallweb/feed\"\n\n[[source]]\nname = \"HN\"\ntitle = \"Best of HN\"\nurl = \"https://news.ycombinator.com/best/rss\"\n",
+            ),
+        );
+        let sources = file.sources().unwrap();
+        let names: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|source| (source.name.as_str(), source.title.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("small web", "Small Web"),
+                ("hn", "Best of HN"),
+                ("lobsters", "Lobsters")
+            ]
+        );
+        assert_eq!(
+            file.read().unwrap().len(),
+            1,
+            "a source isn't a subscription"
         );
     }
 
