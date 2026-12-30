@@ -5,10 +5,12 @@
 //! - [`fetch`]: HTTP, feed parsing, and finding a site's feed from its address.
 //! - [`opml`]: a list of subscriptions from another reader.
 //! - [`subs`]: `feeds.toml`, the subscriptions as a file to edit by hand.
+//! - [`elsewhere`]: the sites the subscribed blogs link to, counted from their posts.
 //! - [`doc`]: a post's HTML as headings, paragraphs, quotes, lists, code and images.
 
 pub mod dict;
 pub mod doc;
+pub mod elsewhere;
 pub mod fetch;
 pub mod opml;
 pub mod store;

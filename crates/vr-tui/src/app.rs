@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 use vr_core::dict::{self, Kind, Part};
 use vr_core::doc::{self, Doc, Inline};
+use vr_core::elsewhere::{self, Site};
 use vr_core::fetch::{Fetched, NewPost, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
@@ -66,6 +67,10 @@ const HELP: &[(&str, &str)] = &[
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
+    (
+        "Space e",
+        "the sites your blogs link to: Enter what a site has, p the page linked, a add, d pass",
+    ),
     (
         "Space f",
         "find a blog by typing, in a list of those Hacker News has liked, to look through it",
@@ -239,6 +244,8 @@ pub struct App {
     jump: Option<Jump>,
     /// What `:search` found in every post, as a list over the outline.
     results: Option<Results>,
+    /// The sites the subscribed blogs link to, as a list over the outline.
+    elsewhere: Option<Elsewhere>,
     /// A source's links being looked through, under whatever is being read from it.
     /// A list to choose from by typing, over everything else.
     picker: Option<Picker<Pick>>,
@@ -481,6 +488,7 @@ impl App {
             jump: None,
             finding: None,
             results: None,
+            elsewhere: None,
             picker: None,
             browsing: None,
             wants_blogs: false,
@@ -1024,6 +1032,12 @@ impl App {
                     }
                     Err(error) => self.status = format!("{input}: {error}"),
                 },
+                Done::Checked { site, feed } => {
+                    self.store.set_checked(&site, feed.as_deref(), self.now)?;
+                    if let Some(list) = &mut self.elsewhere {
+                        list.checked(&site, feed);
+                    }
+                }
                 Done::Blogs(result) => match result {
                     Ok(text) => {
                         self.store.set_setting("blogs", &text)?;
@@ -1544,6 +1558,10 @@ impl App {
                     let browsing = self.browsing.as_mut().expect("checked");
                     browsing.move_to(line.saturating_sub(1));
                 }
+                (None, _) if self.elsewhere.is_some() => {
+                    let elsewhere = self.elsewhere.as_mut().expect("checked");
+                    elsewhere.move_to(line.saturating_sub(1));
+                }
                 (None, Some(results)) => results.move_to(line.saturating_sub(1)),
                 (None, None) => self.jump_to(line.saturating_sub(1)),
             }
@@ -1567,6 +1585,8 @@ impl App {
                 reader.put(line(reader.top, reader.height, reader.line_count()), 0);
             } else if let Some(browsing) = &mut self.browsing {
                 browsing.move_to(line(browsing.top, browsing.height, browsing.items.len()));
+            } else if let Some(sites) = &mut self.elsewhere {
+                sites.move_to(line(sites.top, sites.height, sites.sites.len()));
             } else if let Some(results) = &mut self.results {
                 results.move_to(line(results.top, results.height, results.hits.len()));
             } else {
@@ -1593,12 +1613,14 @@ impl App {
                 // Space is the leader everywhere but in a page's list of links.
                 KeyCode::Char('b') if prefix == Some(' ') && !control => self.pick_source(),
                 KeyCode::Char('f') if prefix == Some(' ') && !control => self.find_blog()?,
+                KeyCode::Char('e') if prefix == Some(' ') && !control => self.open_elsewhere()?,
                 KeyCode::Char(' ') if prefix.is_none() && !control && self.links.is_none() => {
                     self.prefix = Some(' ');
                 }
                 _ if self.links.is_some() => self.key_in_links(code, control, prefix),
                 _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
                 _ if self.browsing.is_some() => self.key_in_browsing(code, control, prefix),
+                _ if self.elsewhere.is_some() => self.key_in_elsewhere(code, control, prefix)?,
                 _ if self.results.is_some() => self.key_in_results(code, control, prefix)?,
                 _ => self.key_in_outline(code, control, prefix)?,
             }
@@ -1764,9 +1786,14 @@ impl App {
             detail: "the newest from each subject, as one list".to_string(),
             pick: Pick::Queue,
         };
+        let cited = Item {
+            label: "Elsewhere".to_string(),
+            detail: "the sites your blogs link to · Space e".to_string(),
+            pick: Pick::Elsewhere,
+        };
         let items = here
             .into_iter()
-            .chain([queue])
+            .chain([queue, cited])
             .chain(sources)
             .chain([blogs])
             .collect();
@@ -1855,6 +1882,11 @@ impl App {
                         self.jobs.browse(title, address);
                     }
                     Some(Pick::Queue) => self.browse_queue(),
+                    Some(Pick::Elsewhere) => {
+                        if let Err(error) = self.open_elsewhere() {
+                            self.status = error.to_string();
+                        }
+                    }
                     Some(Pick::Blogs) => {
                         if let Err(error) = self.find_blog() {
                             self.status = error.to_string();
@@ -2116,6 +2148,113 @@ impl App {
             ) => {
                 self.results = None;
             }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Lists the sites the subscribed blogs link to, counted from the posts there are.
+    fn open_elsewhere(&mut self) -> Result<()> {
+        self.close_reader()?;
+        let feeds: Vec<Feed> = self.feeds.iter().map(|feed| feed.feed.clone()).collect();
+        let feeds: Vec<Feed> = feeds.into_iter().filter(|feed| feed.id != SHELF).collect();
+        let checked = self.store.checked(self.now)?;
+        let (posts, passed) = (self.store.linking()?, self.store.passed()?);
+        let sites = elsewhere::sites(&feeds, &posts, &passed, &checked);
+        // The first of those not yet looked at for a feed are, behind the list: one with
+        // none is nobody's blog, and goes.
+        let unknown = sites
+            .iter()
+            .filter(|site| !checked.contains_key(&site.host));
+        let unknown: Vec<String> = unknown.take(CHECK_MOST).map(|s| s.host.clone()).collect();
+        self.status = match (sites.len(), unknown.len()) {
+            (0, _) => "no post links anywhere new yet".to_string(),
+            (_, 0) => String::new(),
+            (_, count) => format!("looking at {count} sites for feeds"),
+        };
+        if !unknown.is_empty() {
+            self.jobs.check(unknown);
+        }
+        (self.browsing, self.results) = (None, None);
+        self.browsed.clear();
+        self.elsewhere = Some(Elsewhere {
+            sites,
+            cursor: 0,
+            top: 0,
+            height: 1,
+        });
+        Ok(())
+    }
+
+    /// Keys in the list of sites linked to.
+    #[allow(
+        clippy::match_same_arms,
+        reason = "a prefix's stray second key is dropped before the plain keys are tried"
+    )]
+    fn key_in_elsewhere(
+        &mut self,
+        code: KeyCode,
+        control: bool,
+        prefix: Option<char>,
+    ) -> Result<()> {
+        let Some(list) = &mut self.elsewhere else {
+            return Ok(());
+        };
+        let half = (list.height / 2).max(1) as isize;
+        let site = list.sites.get(list.cursor);
+        let host = site.map(|site| site.host.clone());
+        // What the newest post that links there links to.
+        let cited = site.and_then(|site| site.cites.first().map(|cite| cite.url.clone()));
+        match (prefix, code) {
+            (Some('g'), KeyCode::Char('g')) => list.move_to(0),
+            (Some('g'), KeyCode::Char('x')) => self.browse(cited),
+            (Some('g'), KeyCode::Char('y')) => self.copy(cited),
+            (Some(_), _) => {}
+            (None, KeyCode::Char('d')) if control => list.move_by(half),
+            (None, KeyCode::Char('u')) if control => list.move_by(-half),
+            (None, KeyCode::Char('f')) if control => list.move_by(half * 2),
+            (None, KeyCode::Char('b')) if control => list.move_by(-half * 2),
+            (None, _) if control => {}
+            (None, KeyCode::Char('g')) => self.prefix = Some('g'),
+            (None, KeyCode::Char('j') | KeyCode::Down) => list.move_by(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => list.move_by(-1),
+            (None, KeyCode::Char('G')) => list.move_to(usize::MAX),
+            (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
+                // What the site has lately, to look through before subscribing.
+                let feed = site.and_then(|site| site.feed.clone());
+                if let Some(host) = host {
+                    self.status = format!("looking for a feed at {host}");
+                    self.jobs
+                        .browse(None, feed.unwrap_or_else(|| format!("https://{host}/")));
+                }
+            }
+            // The page that was linked to, read here: q comes back to the list.
+            (None, KeyCode::Char('p')) => {
+                if let Some(cited) = cited {
+                    self.open_page(cited);
+                }
+            }
+            (None, KeyCode::Char('o')) => self.browse(cited),
+            (None, KeyCode::Char('y')) => self.copy(cited),
+            (None, KeyCode::Char('a')) => {
+                if let Some(host) = host {
+                    self.status = format!("looking for a feed at {host}");
+                    self.jobs.find(host);
+                }
+            }
+            (None, KeyCode::Char('d')) => {
+                // Passed over, for good.
+                if let Some(host) = host {
+                    self.store.set_passed(&host)?;
+                    list.sites.remove(list.cursor);
+                    list.move_by(0);
+                    self.status = format!("passed over {host}");
+                }
+            }
+            (
+                None,
+                KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
+            ) => self.elsewhere = None,
             _ => {}
         }
         Ok(())
@@ -2576,6 +2715,7 @@ impl App {
             "browse" | "b" => self.browse_source(argument),
             "hn" => self.browse_source("hn"),
             "queue" => self.browse_queue(),
+            "elsewhere" => self.open_elsewhere()?,
             "blogs" => self.find_blog()?,
             "add" => {
                 // With no address: the link under the cursor, or the page a link led to.
@@ -2666,6 +2806,10 @@ impl App {
             browsing.draw(frame, list, self.now);
             let (top, cursor) = (browsing.top, browsing.cursor);
             let numbers = list_numbers(top, cursor, browsing.items.len(), browsing.height, 1);
+            frame.render_widget(Paragraph::new(numbers), gutter);
+        } else if let Some(sites) = &mut self.elsewhere {
+            sites.draw(frame, list, self.now);
+            let numbers = list_numbers(sites.top, sites.cursor, sites.sites.len(), sites.height, 3);
             frame.render_widget(Paragraph::new(numbers), gutter);
         } else if let Some(results) = &mut self.results {
             results.draw(frame, list, self.now);
@@ -2861,6 +3005,13 @@ impl App {
                     let browsing = self.browsing.as_ref().expect("checked");
                     (format!(":browse — {}", browsing.title), false)
                 }
+                None if self.elsewhere.is_some() => {
+                    let sites = self.elsewhere.as_ref().expect("checked").sites.len();
+                    (
+                        format!(":elsewhere — {sites} sites your blogs link to"),
+                        false,
+                    )
+                }
                 None if self.results.is_some() => {
                     let results = self.results.as_ref().expect("checked");
                     let found = match results.hits.len() {
@@ -2974,6 +3125,116 @@ impl Links {
     }
 }
 
+/// How many sites are looked at for a feed each time the list is opened.
+const CHECK_MOST: usize = 40;
+
+/// The sites the subscribed blogs link to, most linked first.
+struct Elsewhere {
+    sites: Vec<Site>,
+    cursor: usize,
+    top: usize,
+    /// How many sites the window showed when last drawn.
+    height: usize,
+}
+
+impl Elsewhere {
+    fn move_to(&mut self, site: usize) {
+        self.cursor = site.min(self.sites.len().saturating_sub(1));
+    }
+
+    fn move_by(&mut self, by: isize) {
+        self.move_to(self.cursor.saturating_add_signed(by));
+    }
+
+    /// Takes in what looking at a site for a feed found: its feed, or with none, the site
+    /// goes. The cursor stays on the site it was on.
+    fn checked(&mut self, host: &str, feed: Option<String>) {
+        let Some(at) = self.sites.iter().position(|site| site.host == host) else {
+            return;
+        };
+        match feed {
+            Some(feed) => self.sites[at].feed = Some(feed),
+            None => {
+                self.sites.remove(at);
+                if at < self.cursor {
+                    self.cursor -= 1;
+                }
+                self.move_by(0);
+            }
+        }
+    }
+
+    /// Draws each site as two lines: its name with how much links to it, and under that the
+    /// newest post that does, which is the reason it's here.
+    fn draw(&mut self, frame: &mut Frame, area: Rect, now: i64) {
+        self.height = (area.height as usize / 3).max(1);
+        self.top = self.top.min(self.cursor);
+        self.top = self.top.max((self.cursor + 1).saturating_sub(self.height));
+        let width = area.width.saturating_sub(2).min(OUTLINE_WIDTH) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        let shown = self.sites.iter().enumerate().skip(self.top);
+        for (index, site) in shown.take(self.height) {
+            let plural = |count: usize, one: &str| match count {
+                1 => format!("1 {one}"),
+                count => format!("{count} {one}s"),
+            };
+            let newest = site.cites.first();
+            let when = newest.map_or(String::new(), |cite| age(now, cite.published));
+            let weight = match site.blogs {
+                1 => plural(site.cites.len(), "post"),
+                blogs => format!(
+                    "{}, {}",
+                    plural(blogs, "blog"),
+                    plural(site.cites.len(), "post")
+                ),
+            };
+            let right = format!("  {weight} {when:>3}");
+            let room = width.saturating_sub(right.width());
+            let host = fit(&site.host, room);
+            let pad = " ".repeat(room.saturating_sub(host.width()));
+            let mut head = Line::from(vec![
+                // One known to have a feed stands out from those not looked at yet.
+                Span::styled(
+                    format!("{host}{pad}"),
+                    match site.feed {
+                        Some(_) => theme::feed(),
+                        None => Style::new(),
+                    },
+                ),
+                Span::styled(right, theme::faint()),
+            ]);
+            let from = newest.map_or(String::new(), |cite| {
+                let more = match site.cites.len() {
+                    1 => String::new(),
+                    count => format!(", and {} more", count - 1),
+                };
+                format!("  from {} — {}{more}", cite.post, cite.blog)
+            });
+            let from = match from.width() > width {
+                true => fit(&from, width),
+                false => from,
+            };
+            let mut reason = Line::styled(from, theme::faint());
+            if index == self.cursor {
+                head = head.patch_style(theme::cursor());
+                let pad = width.saturating_sub(reason.width());
+                reason.push_span(Span::raw(" ".repeat(pad)));
+                reason = reason.patch_style(Style::new().bg(theme::SURFACE0));
+            }
+            lines.extend([head, reason, Line::raw("")]);
+        }
+        if self.sites.is_empty() {
+            lines.push(Line::styled("nothing yet", theme::faint()));
+        }
+        let area = Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
 /// A place in what a window shows, for the cursor to go to.
 #[derive(Clone, Copy)]
 enum Place {
@@ -3041,6 +3302,8 @@ enum Pick {
     Blogs,
     /// Fetch the queue.
     Queue,
+    /// List the sites the subscribed blogs link to.
+    Elsewhere,
 }
 
 /// A source being looked through: what its feed has now, each a link to someone's page.
@@ -4602,6 +4865,74 @@ mod tests {
         assert_eq!(app.cursor, app.rows.len() - 1);
         keys(&mut app, "H");
         assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn the_sites_the_blogs_link_to_are_listed_and_passed_over() {
+        let mut store = Store::in_memory().unwrap();
+        let links = |to: &[&str]| -> String {
+            let link = |to: &&str| format!("<p><a href=\"https://{to}/post\">a link</a></p>");
+            to.iter().map(link).collect()
+        };
+        for (blog, to) in [
+            (
+                "alpha",
+                vec!["far.example", "near.example", "en.wikipedia.org"],
+            ),
+            ("bravo", vec!["far.example", "alpha.example"]),
+        ] {
+            let fetched = Fetched {
+                title: Some(blog.into()),
+                posts: vec![post(
+                    &format!("{blog}1"),
+                    &format!("{blog} writes"),
+                    2,
+                    &links(&to),
+                )],
+                ..Default::default()
+            };
+            let url = format!("https://{blog}.example/feed");
+            subscribe(&mut store, &url, &fetched, None).unwrap();
+        }
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        app.set_now(NOW);
+        keys(&mut app, " e");
+        let hosts = |app: &App| -> Vec<String> {
+            let sites = &app.elsewhere.as_ref().expect("the list is open").sites;
+            sites.iter().map(|site| site.host.clone()).collect()
+        };
+        // Neither a subscription nor an encyclopedia is a suggestion.
+        assert_eq!(hosts(&app), ["far.example", "near.example"]);
+        let shown = screen(&mut app);
+        assert!(shown[0].starts_with("1    far.example"), "{shown:?}");
+        assert!(shown[0].contains("2 blogs, 2 posts"), "{shown:?}");
+        assert!(shown[1].contains("from "), "{shown:?}");
+        assert!(shown[3].starts_with("  1  near.example"), "{shown:?}");
+        // The page linked to is read here, and q comes back to the list.
+        keys(&mut app, "p");
+        let reader = app.reader.as_ref().expect("the page is open");
+        assert_eq!(
+            reader.post.head.url.as_deref(),
+            Some("https://far.example/post")
+        );
+        keys(&mut app, "q");
+        assert!(app.reader.is_none() && app.elsewhere.is_some());
+        // Passed over, it's gone for good.
+        keys(&mut app, "d");
+        assert_eq!(hosts(&app), ["near.example"]);
+        keys(&mut app, "q");
+        assert!(app.elsewhere.is_none());
+        keys(&mut app, ":elsewhere\n");
+        assert_eq!(hosts(&app), ["near.example"]);
+        // Found to have a feed, it's known by it. Found to have none, it goes.
+        let list = app.elsewhere.as_mut().unwrap();
+        list.checked("near.example", Some("https://near.example/feed".into()));
+        assert_eq!(
+            list.sites[0].feed.as_deref(),
+            Some("https://near.example/feed")
+        );
+        list.checked("near.example", None);
+        assert!(list.sites.is_empty());
     }
 
     #[test]

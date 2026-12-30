@@ -36,6 +36,8 @@ pub enum Done {
     },
     /// The list of blogs to choose from was fetched, as OPML.
     Blogs(Result<String, String>),
+    /// A site was looked at for a feed: its host, and the feed's address if it has one.
+    Checked { site: String, feed: Option<String> },
     /// A post's own page was fetched for its article, as HTML.
     Article {
         post_id: i64,
@@ -61,6 +63,9 @@ pub struct Jobs {
     /// The folder fetched pictures are kept in, as their files came.
     cache: Option<PathBuf>,
 }
+
+/// How many sites are looked at for a feed at once.
+const CHECKING: usize = 4;
 
 /// What the queue is asked for by, in place of an address.
 pub const QUEUE: &str = "queue";
@@ -284,6 +289,26 @@ impl Jobs {
                 result,
             });
         });
+    }
+
+    /// Looks at each of these sites for a feed, a few at a time. One [`Done::Checked`] comes
+    /// back for each.
+    pub fn check(&self, sites: Vec<String>) {
+        let sites = Arc::new(Mutex::new(VecDeque::from(sites)));
+        for _ in 0..CHECKING {
+            let (client, sender, sites) = (self.client.clone(), self.sender.clone(), sites.clone());
+            thread::spawn(move || {
+                // The lock is let go before the site is fetched.
+                let next = || sites.lock().ok().and_then(|mut sites| sites.pop_front());
+                while let Some(site) = next() {
+                    let found = client.find(&format!("https://{site}/"));
+                    let feed = found.ok().map(|(feed, _)| feed);
+                    if sender.send(Done::Checked { site, feed }).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
     }
 
     /// Fetches a list of blogs, as OPML. One [`Done::Blogs`] comes back.
