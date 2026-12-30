@@ -57,6 +57,8 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 - A footnote's mark is in colour, and `Enter` on its line opens the note in a window by it. `Enter`
   again is the line's next note, and a digit follows that link of the note's. Notes that are
   cited are taken out of the post's end.
+- A box that opens (`<details>`) is shut, with `▸` before its summary. `za` or `Enter` on its line
+  opens it.
 - `K` shows what the word under the cursor means: from the dictionaries macOS has, and from
   Wiktionary when they don't have it or it isn't macOS.
 - `f` switches between the feed's text and the full text from the post's page. A feed that only

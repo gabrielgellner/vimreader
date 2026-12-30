@@ -2,7 +2,7 @@
 //! through a buffer in Vim. The cursor is how a link is reached, and what a word to look up or
 //! a picture to open is under.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthChar;
@@ -11,7 +11,7 @@ use vr_core::store::{Post, PostHead};
 
 use crate::graphics::{self, Picture};
 use crate::jump::{self, Match};
-use crate::layout::{Mark, Pictures, Placed, Target, lay_out, wrap};
+use crate::layout::{Mark, Pictures, Placed, Target, lay_out_with, wrap};
 use crate::theme;
 
 /// The lines kept between the cursor and the window's edge.
@@ -56,6 +56,8 @@ pub(crate) struct Reader {
     pub width: usize,
     pub top: usize,
     pub height: usize,
+    /// The boxes that open which are open, by their numbers.
+    open: HashSet<usize>,
     /// The text last searched for with `/`, whose places are lit.
     pub search: Option<String>,
     /// The cursor's line and column, and the column it would be in were the line long enough.
@@ -75,6 +77,7 @@ fn picture_sources(blocks: &[Block], sources: &mut Vec<String>) {
         match block {
             Block::Image { src, .. } if !sources.contains(src) => sources.push(src.clone()),
             Block::Quote(inner) => picture_sources(inner, sources),
+            Block::Details { blocks, .. } => picture_sources(blocks, sources),
             Block::List { items, .. } => {
                 items.iter().for_each(|item| picture_sources(item, sources));
             }
@@ -111,6 +114,7 @@ impl Reader {
             width: 0,
             top: 0,
             height: 0,
+            open: HashSet::new(),
             search: None,
             cursor: (0, 0),
             want: 0,
@@ -225,7 +229,7 @@ impl Reader {
                     .map(Line::from),
             );
         }
-        let laid = lay_out(&self.doc, width, &pictures);
+        let laid = lay_out_with(&self.doc, width, &pictures, &self.open);
         self.header = lines.len();
         self.starts = laid.starts;
         self.marks = laid.marks;
@@ -262,7 +266,24 @@ impl Reader {
         self.top = 0;
         self.cursor = (0, 0);
         self.want = 0;
+        self.open.clear();
         self.stale = true;
+    }
+
+    /// Opens the box whose summary is on the cursor's line, or shuts it. False when the line
+    /// has none.
+    pub fn toggle_details(&mut self) -> bool {
+        let line = self.cursor.0;
+        let number = self.marks.iter().find_map(|mark| match mark.target {
+            Target::Details(number) if mark.line == line => Some(number),
+            _ => None,
+        });
+        let Some(number) = number else { return false };
+        if !self.open.remove(&number) {
+            self.open.insert(number);
+        }
+        self.stale = true;
+        true
     }
 
     // --- Places ---

@@ -2,7 +2,7 @@
 //! lists hung from their markers, code and tables kept on their own lines. With the lines come
 //! the marks: where in them each link and picture is, for the cursor to act on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ratatui::style::{Modifier, Style};
@@ -28,6 +28,8 @@ pub type Pictures = HashMap<String, Placed>;
 /// What a stretch of a line is, beyond its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// A box that opens, by its number among the post's, counted from the top.
+    Details(usize),
     /// A footnote's mark, as an index into the post's notes.
     Note(usize),
     /// A link, as an index into the post's links.
@@ -59,14 +61,37 @@ struct Page<'a> {
     marks: Vec<Mark>,
     pictures: &'a Pictures,
     width: usize,
+    /// The boxes that are open, and the number the next one met has.
+    open: &'a HashSet<usize>,
+    details: usize,
 }
 
 pub fn lay_out(doc: &Doc, width: usize, pictures: &Pictures) -> Laid {
+    lay_out_with(doc, width, pictures, &HashSet::new())
+}
+
+/// How many boxes that open there are in these blocks, those inside others too.
+fn count_details(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Details { blocks, .. } => 1 + count_details(blocks),
+            Block::Quote(inner) => count_details(inner),
+            Block::List { items, .. } => items.iter().map(|item| count_details(item)).sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Lays a post out with some of its boxes open: those whose numbers are given.
+pub fn lay_out_with(doc: &Doc, width: usize, pictures: &Pictures, open: &HashSet<usize>) -> Laid {
     let mut page = Page {
         lines: Vec::new(),
         marks: Vec::new(),
         pictures,
         width: width.max(20),
+        open,
+        details: 0,
     };
     let mut starts = Vec::new();
     for block in &doc.blocks {
@@ -187,17 +212,53 @@ impl Page<'_> {
                         self.blocks(item, &item_first, &item_rest, true);
                     }
                 }
+                Block::Details { summary, blocks } => {
+                    let number = self.details;
+                    self.details += 1;
+                    let open = self.open.contains(&number);
+                    let mark = Span::styled(if open { "▾ " } else { "▸ " }, theme::faint());
+                    let with = |prefix: &[Span<'static>], span: Span<'static>| {
+                        prefix.iter().cloned().chain([span]).collect::<Spans>()
+                    };
+                    let at = self.lines.len();
+                    let indent = width_of(first);
+                    self.marks.push(Mark {
+                        line: at,
+                        columns: indent..indent + 1,
+                        target: Target::Details(number),
+                    });
+                    let summary =
+                        wrap_marked(summary, room.saturating_sub(2).max(8), theme::bold());
+                    self.rows(summary, &with(first, mark), &with(rest, Span::raw("  ")));
+                    if open {
+                        let inside = with(rest, Span::styled("│ ", theme::faint()));
+                        self.blocks(blocks, &inside, &inside, false);
+                    } else {
+                        // Those inside keep their numbers whether this one is open or not.
+                        self.details += count_details(blocks);
+                    }
+                }
                 Block::Code(code) => {
+                    // A line too long for the window goes on under itself, after a mark.
                     let style = Style::new().fg(theme::CODE);
-                    let rows = code
-                        .lines()
-                        .map(|text| {
-                            vec![Span::styled(
-                                format!("  {}", text.replace('\t', "    ")),
-                                style,
-                            )]
-                        })
-                        .collect();
+                    let wide = room.saturating_sub(4).max(8);
+                    let mut rows = Vec::new();
+                    for text in code.lines() {
+                        let text = text.replace('\t', "    ");
+                        let mut piece = String::new();
+                        let mut lead = Span::raw("  ");
+                        for character in text.chars() {
+                            if piece.width() + character.width().unwrap_or(0) > wide {
+                                rows.push(vec![
+                                    lead,
+                                    Span::styled(std::mem::take(&mut piece), style),
+                                ]);
+                                lead = Span::styled("  ↪ ", theme::faint());
+                            }
+                            piece.push(character);
+                        }
+                        rows.push(vec![lead, Span::styled(piece, style)]);
+                    }
                     self.rows(
                         Wrapped {
                             rows,
@@ -465,7 +526,7 @@ fn table(rows: &[Vec<String>], width: usize) -> Vec<Spans> {
     let room = width
         .saturating_sub(GAP.width() * (columns - 1))
         .max(columns);
-    // The widest column gives way first, until they fit.
+    // The widest column gives way first, until they fit. Its cells then go onto more lines.
     while widths.iter().sum::<usize>() > room {
         let widest = (0..columns)
             .max_by_key(|&column| widths[column])
@@ -482,16 +543,38 @@ fn table(rows: &[Vec<String>], width: usize) -> Vec<Spans> {
         } else {
             Style::new()
         };
-        let mut spans = Vec::new();
-        for (column, &wide) in widths.iter().enumerate() {
-            if column > 0 {
-                spans.push(Span::styled(GAP, theme::faint()));
+        // Each cell wrapped to its column, and the row as tall as its tallest cell.
+        let cells: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(column, &wide)| {
+                let inline = Inline {
+                    text: row.get(column).cloned().unwrap_or_default(),
+                    style: Default::default(),
+                    link: None,
+                    note: None,
+                };
+                wrap(&[inline], wide.max(1), Style::new())
+                    .into_iter()
+                    .map(|spans| spans.iter().map(|span| &span.content[..]).collect())
+                    .collect()
+            })
+            .collect();
+        let tall = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line in 0..tall {
+            let mut spans = Vec::new();
+            for (column, &wide) in widths.iter().enumerate() {
+                if column > 0 {
+                    spans.push(Span::styled(GAP, theme::faint()));
+                }
+                let cell = cells[column].get(line).map_or("", String::as_str);
+                spans.push(Span::styled(fit(cell, wide), style));
             }
-            let cell = row.get(column).map_or("", String::as_str);
-            spans.push(Span::styled(fit(cell, wide), style));
+            lines.push(spans);
         }
-        lines.push(spans);
-        if index == 0 && rows.len() > 1 {
+        let wrapped = cells.iter().any(|cell| cell.len() > 1);
+        if (index == 0 && rows.len() > 1) || (wrapped && index + 1 < rows.len()) {
+            // Under the heading, and between rows when a row is more than a line.
             let rule: Vec<String> = widths.iter().map(|&wide| "─".repeat(wide)).collect();
             lines.push(vec![Span::styled(rule.join("─┼─"), theme::faint())]);
         }
@@ -563,7 +646,8 @@ mod tests {
             [
                 "Name │ Note         ",
                 "─────┼──────────────",
-                "a    │ a long note… "
+                "a    │ a long note  ",
+                "     │ that is cut  ",
             ]
         );
     }
@@ -620,6 +704,62 @@ mod tests {
                     columns: 0..9,
                     target: Target::Picture("https://a.example/p.png".into()),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_box_is_shut_until_it_is_opened() {
+        let html = "<details><summary>Proof</summary><p>It follows.</p>\
+                    <details><summary>Inner</summary><p>Deep.</p></details></details>\
+                    <details><summary>Other</summary><p>Else.</p></details>";
+        let doc = doc::parse(html, None);
+        let shut = lay_out(&doc, 30, &Pictures::new());
+        assert_eq!(text(&shut.lines), ["▸ Proof", "", "▸ Other"]);
+        // The third box is the third whether or not the first is open.
+        let numbers: Vec<&Target> = shut.marks.iter().map(|mark| &mark.target).collect();
+        assert_eq!(numbers, [&Target::Details(0), &Target::Details(2)]);
+        let open = lay_out_with(&doc, 30, &Pictures::new(), &HashSet::from([0, 2]));
+        assert_eq!(
+            text(&open.lines),
+            [
+                "▾ Proof",
+                "│ It follows.",
+                "│",
+                "│ ▸ Inner",
+                "",
+                "▾ Other",
+                "│ Else."
+            ]
+        );
+    }
+
+    #[test]
+    fn long_code_goes_on_under_itself_and_cells_wrap() {
+        let html = "<pre>let a_long_name = another_long_name + 1;\nshort</pre>";
+        let laid = lay_out(&doc::parse(html, None), 24, &Pictures::new());
+        assert_eq!(
+            text(&laid.lines),
+            [
+                "  let a_long_name = an",
+                "  ↪ other_long_name + 1;",
+                "  short"
+            ]
+        );
+        let html = "<table><tr><th>Name</th><th>What it is</th></tr>\
+                    <tr><td>Alpha</td><td>The first letter of the Greek alphabet</td></tr>\
+                    <tr><td>Beta</td><td>The second</td></tr></table>";
+        let laid = lay_out(&doc::parse(html, None), 24, &Pictures::new());
+        assert_eq!(
+            text(&laid.lines),
+            [
+                "Name  │ What it is      ",
+                "──────┼─────────────────",
+                "Alpha │ The first letter",
+                "      │ of the Greek    ",
+                "      │ alphabet        ",
+                "──────┼─────────────────",
+                "Beta  │ The second      ",
             ]
         );
     }
