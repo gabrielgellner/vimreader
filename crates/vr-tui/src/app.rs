@@ -2620,14 +2620,30 @@ impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         frame.render_widget(Block::new().style(theme::base()), frame.area());
         let [body, bottom] = Self::split(frame.area());
+        // A list always has its lines numbered from the cursor's, to jump by.
+        let [gutter, list] =
+            Layout::horizontal([Constraint::Length(LIST_GUTTER), Constraint::Min(0)]).areas(body);
         if let Some(links) = &mut self.links {
-            links.draw(frame, body);
+            links.draw(frame, list);
+            let numbers = list_numbers(links.top, links.cursor, links.items.len(), links.height, 2);
+            frame.render_widget(Paragraph::new(numbers), gutter);
         } else if self.reader.is_some() {
             self.draw_reader(frame, body);
         } else if let Some(browsing) = &mut self.browsing {
-            browsing.draw(frame, body, self.now);
+            browsing.draw(frame, list, self.now);
+            let (top, cursor) = (browsing.top, browsing.cursor);
+            let numbers = list_numbers(top, cursor, browsing.items.len(), browsing.height, 1);
+            frame.render_widget(Paragraph::new(numbers), gutter);
         } else if let Some(results) = &mut self.results {
-            results.draw(frame, body, self.now);
+            results.draw(frame, list, self.now);
+            let numbers = list_numbers(
+                results.top,
+                results.cursor,
+                results.hits.len(),
+                results.height,
+                3,
+            );
+            frame.render_widget(Paragraph::new(numbers), gutter);
         } else {
             self.draw_outline(frame, body);
         }
@@ -2923,6 +2939,32 @@ impl Links {
         };
         frame.render_widget(Paragraph::new(lines), area);
     }
+}
+
+/// How many columns a list's numbers take.
+const LIST_GUTTER: u16 = 4;
+
+/// The numbers beside a list: how far each item is from the cursor's, which has its own place
+/// in the list instead, at the left. `per` is how many lines an item takes.
+fn list_numbers(
+    top: usize,
+    cursor: usize,
+    items: usize,
+    height: usize,
+    per: usize,
+) -> Vec<Line<'static>> {
+    let width = LIST_GUTTER as usize - 1;
+    let mut lines = Vec::new();
+    for item in top..items.min(top + height) {
+        lines.push(if item == cursor {
+            let here = Style::new().fg(theme::LAVENDER);
+            Line::styled(format!("{:<width$}", item + 1), here)
+        } else {
+            Line::styled(format!("{:>width$}", item.abs_diff(cursor)), theme::read())
+        });
+        lines.extend((1..per).map(|_| Line::default()));
+    }
+    lines
 }
 
 /// What choosing a line of the list to choose from does.
@@ -4159,7 +4201,7 @@ mod tests {
         keys(&mut app, ":search noth another\n");
         assert!(app.reader.is_none());
         let shown = screen(&mut app);
-        assert!(shown[0].starts_with(" Linker  Links"), "{shown:?}");
+        assert!(shown[0].starts_with("1    Linker  Links"), "{shown:?}");
         assert!(
             shown[1].contains("See the first one and another"),
             "{shown:?}"
@@ -4348,7 +4390,7 @@ mod tests {
         assert!(items.len() >= 2, "{items:?}");
         assert_eq!(at, 0, "on the first link from the cursor");
         let shown = screen(&mut app);
-        assert_eq!(shown[0].trim(), items[0].0);
+        assert_eq!(shown[0].trim(), format!("1    {}", items[0].0));
         assert_eq!(shown[1].trim(), items[0].1);
         // Down one and copied: the terminal is handed the address once.
         keys(&mut app, "jy");
@@ -4524,7 +4566,9 @@ mod tests {
             app.tick().unwrap();
         }
         let shown = screen(&mut app);
-        assert!(shown[0].trim_start().starts_with("Story 1"), "{shown:?}");
+        // Numbered from the cursor's line, which has its place in the list.
+        assert!(shown[0].starts_with("1    Story 1"), "{shown:?}");
+        assert!(shown[1].starts_with("  1  Story 2"), "{shown:?}");
         assert!(shown[0].contains("blog1.example"), "{shown:?}");
         assert!(
             shown.last().unwrap().contains(":browse — Hacker News"),
