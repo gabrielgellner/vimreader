@@ -915,15 +915,22 @@ impl App {
                     result,
                 } => match result {
                     Ok((_, fetched)) => {
-                        self.close_reader()?;
                         self.results = None;
                         let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
                         self.status.clear();
+                        // What was being read is put by, with the way back from it, for q in
+                        // the list to come back to.
+                        let mut held = self.reader.take().map(|reader| Held {
+                            reader,
+                            back: std::mem::take(&mut self.back),
+                            forward: std::mem::take(&mut self.forward),
+                        });
                         // A list reached from another has that one to come back to. The same
-                        // one fetched again takes its own place.
-                        let from = self.browsing.take();
-                        if let Some(from) = from.filter(|from| from.input != input) {
-                            self.browsed.push(from);
+                        // one fetched again takes its own place, and keeps what it had put by.
+                        match self.browsing.take() {
+                            Some(same) if same.input == input => held = held.or(same.held),
+                            Some(from) => self.browsed.push(from),
+                            None => {}
                         }
                         self.browsing = Some(Browsing {
                             title,
@@ -933,6 +940,7 @@ impl App {
                             cursor: 0,
                             top: 0,
                             height: 1,
+                            held,
                         });
                     }
                     Err(error) => self.status = format!("{input}: {error}"),
@@ -1250,6 +1258,19 @@ impl App {
 
     /// Saves what quitting would lose.
     pub fn leave(&mut self) -> Result<()> {
+        // A post put by under a list is the one being read, and its place is kept as if the
+        // list had been left first.
+        let lists = self
+            .browsing
+            .take()
+            .into_iter()
+            .chain(self.browsed.drain(..).rev());
+        let held = lists.filter_map(|list| list.held).next();
+        if let (None, Some(held)) = (&self.reader, held) {
+            self.reader = Some(held.reader);
+            self.back = held.back;
+            self.forward = held.forward;
+        }
         // The post being read, or the one a link was followed from, to open again at start.
         let reading = self
             .back
@@ -1657,7 +1678,19 @@ impl App {
             (
                 None,
                 KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
-            ) => self.browsing = self.browsed.pop(),
+            ) => {
+                // Back to what was being read when the list was asked for, over the list
+                // it was opened from; or with nothing put by, to that list.
+                let held = self.browsing.take().and_then(|list| list.held);
+                self.browsing = self.browsed.pop();
+                if let Some(mut held) = held {
+                    // Its pictures are still with the terminal, and the window may have changed.
+                    held.reader.stale = true;
+                    self.reader = Some(held.reader);
+                    self.back = held.back;
+                    self.forward = held.forward;
+                }
+            }
             _ => {}
         }
     }
@@ -2626,6 +2659,15 @@ struct Browsing {
     top: usize,
     /// How many lines the window showed when last drawn.
     height: usize,
+    /// What was being read when the list was asked for.
+    held: Option<Held>,
+}
+
+/// A page put by while a list is looked through, with the pages back and forward from it.
+struct Held {
+    reader: Reader,
+    back: Vec<Reader>,
+    forward: Vec<Reader>,
 }
 
 impl Browsing {
@@ -4117,11 +4159,22 @@ mod tests {
             result: Ok(("https://www.blog2.example/feed".into(), blog)),
         };
         app.jobs.done_sender().send(done).unwrap();
+        // Asked for from the story's page: q in the blog's list comes back to that page, and
+        // q there to the source.
+        keys(&mut app, "\n");
         while app.browsed.is_empty() {
             app.tick().unwrap();
         }
         assert_eq!(app.browsing.as_ref().unwrap().title, "Blog Two");
+        assert!(app.reader.is_none());
         keys(&mut app, "q");
+        let page = app.reader.as_ref().expect("back at the page");
+        assert_eq!(
+            page.post.head.url.as_deref(),
+            Some("https://www.blog2.example/post")
+        );
+        keys(&mut app, "q");
+        assert!(app.reader.is_none());
         assert_eq!(app.browsing.as_ref().unwrap().title, "Hacker News");
         assert_eq!(app.browsing.as_ref().unwrap().cursor, 1);
         keys(&mut app, "q");
