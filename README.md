@@ -34,6 +34,18 @@ Whatever it lists that isn't subscribed to yet is subscribed to at start, on `:s
 `vimreader refresh`, so a deleted database fills itself again. `:add`, `:import` and `:unsubscribe`
 edit the file, keeping its comments. Taking a line out of the file by hand doesn't unsubscribe.
 
+## Reading
+
+A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`, `C-d C-u`.
+
+- `Tab` and `S-Tab` go to the next and the previous link, and the bottom line shows where it goes.
+- `Enter` reads the link here, with the article taken out of its page. `C-o` comes back and `C-i`
+  goes forward again.
+- `gx` opens the link or picture under the cursor in the browser, and `o` the post itself.
+- `K` shows what the word under the cursor means: from the dictionaries macOS has, and from
+  Wiktionary when they don't have it or it isn't macOS.
+- `f` switches between the feed's text and the full text from the post's page.
+
 The database is `vimreader.db` in `$VIMREADER_DATA`, or `~/.local/share/vimreader`.
 
 ## Layout
@@ -59,9 +71,8 @@ changed for someone using the program.
 ## Where it is
 
 A working spike, on the way to a daily driver: subscribe, fetch, the outline, a reader that
-remembers its place and shows a post's pictures, `feeds.toml`, and the full text for feeds that
-only carry summaries. What's
-next is in the [issues](https://github.com/gabrielgellner/vimreader/issues).
+remembers its place and shows a post's pictures, a cursor to follow links and look words up with,
+`feeds.toml`, and the full text for feeds that only carry summaries. What's next is in the [issues](https://github.com/gabrielgellner/vimreader/issues).
 
 ## Licence
 

@@ -557,4 +557,32 @@ impl Reader {
         self.put(mark.line, mark.columns.start);
         true
     }
+
+    /// The word under the cursor, without the punctuation around it or a possessive's ending.
+    /// A word here is letters and digits, with the hyphens and apostrophes inside it.
+    pub fn word(&self) -> Option<String> {
+        let characters = self.characters(self.cursor.0);
+        let at = characters
+            .iter()
+            .position(|&(column, _)| column == self.cursor.1)?;
+        let inside = |c: char| c.is_alphanumeric() || matches!(c, '-' | '\'' | '’');
+        if !inside(characters[at].1) {
+            return None;
+        }
+        let start = (0..=at)
+            .rev()
+            .take_while(|&index| inside(characters[index].1))
+            .last()?;
+        let word: String = characters[start..]
+            .iter()
+            .map(|&(_, character)| character)
+            .take_while(|&character| inside(character))
+            .collect();
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let word = word
+            .strip_suffix("'s")
+            .or_else(|| word.strip_suffix("’s"))
+            .unwrap_or(word);
+        (!word.is_empty()).then(|| word.to_string())
+    }
 }

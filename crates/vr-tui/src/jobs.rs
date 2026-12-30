@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use vr_core::dict::Part;
 use vr_core::fetch::{Article, Client, Fetched, Outcome};
 use vr_core::store::Feed;
 
@@ -30,6 +31,11 @@ pub enum Done {
     Article {
         post_id: i64,
         result: Result<Article, String>,
+    },
+    /// A word the system's dictionaries don't have was looked up in Wiktionary.
+    Defined {
+        word: String,
+        result: Result<Vec<Part>, String>,
     },
     /// One of a post's pictures was fetched and made ready to send to the terminal.
     Picture {
@@ -152,6 +158,15 @@ impl Jobs {
     }
 
     /// Fetches the article from a post's own page. One [`Done::Article`] comes back.
+    /// Looks a word up in Wiktionary.
+    pub fn define(&self, word: String) {
+        let (client, sender) = (self.client.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let result = client.define(&word).map_err(|e| e.to_string());
+            let _ = sender.send(Done::Defined { word, result });
+        });
+    }
+
     pub fn article(&self, post_id: i64, url: String) {
         let (client, sender) = (self.client.clone(), self.sender.clone());
         thread::spawn(move || {

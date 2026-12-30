@@ -7,7 +7,7 @@ use scraper::{Html, Selector};
 use ureq::ResponseExt;
 use url::Url;
 
-use crate::doc;
+use crate::{dict, doc};
 
 /// The article taken out of a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,8 @@ pub enum FetchError {
     BadUrl(String),
     #[error("no article found on the page: {0}")]
     NoArticle(String),
+    #[error("no dictionary has “{0}”")]
+    NoEntry(String),
 }
 
 /// The most a feed or a page may weigh.
@@ -163,6 +165,24 @@ impl Client {
 
     /// Fetches a post's own page and takes the article out of it, as HTML, for a feed that only
     /// carries a summary. What surrounds the article on the page is left behind.
+    /// What Wiktionary says a word means.
+    pub fn define(&self, word: &str) -> Result<Vec<dict::Part>, FetchError> {
+        let none = || FetchError::NoEntry(word.to_string());
+        let mut url = Url::parse("https://en.wiktionary.org/api/rest_v1/page/definition/")
+            .map_err(|_| none())?;
+        url.path_segments_mut()
+            .map_err(|_| none())?
+            .pop_if_empty()
+            .push(word);
+        // A word it doesn't have is a page that's not found.
+        let page = self
+            .get(url.as_str(), "application/json", None, None)
+            .ok()
+            .flatten()
+            .ok_or_else(none)?;
+        dict::wiktionary(word, &page.bytes).ok_or_else(none)
+    }
+
     pub fn article(&self, url: &str) -> Result<Article, FetchError> {
         let page = self
             .get(url, "text/html, */*;q=0.5", None, None)?

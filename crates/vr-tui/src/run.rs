@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
@@ -53,9 +54,12 @@ pub fn run(store: Store, feeds_file: FeedsFile, cache: PathBuf) -> Result<(), Ru
 
     let mut terminal = ratatui::init();
     app.set_cell(cell_size().unwrap_or_default());
+    // The cursor in a post is a block that keeps still: one that blinks draws the eye from
+    // the words.
     execute!(
         std::io::stdout(),
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        SetCursorStyle::SteadyBlock
     )?;
     let result = (|| -> Result<(), RunError> {
         let mut dirty = true;
@@ -88,7 +92,11 @@ pub fn run(store: Store, feeds_file: FeedsFile, cache: PathBuf) -> Result<(), Ru
         app.leave()?;
         Ok(())
     })();
-    let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    let _ = execute!(
+        std::io::stdout(),
+        PopKeyboardEnhancementFlags,
+        SetCursorStyle::DefaultUserShape
+    );
     ratatui::restore();
     result
 }
