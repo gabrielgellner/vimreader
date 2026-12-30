@@ -58,6 +58,10 @@ const HELP: &[(&str, &str)] = &[
     ("", "In the outline"),
     ("j k  J K", "down, up; next, previous subscription"),
     ("gg G  C-d C-u", "top, bottom; half a page down, up"),
+    (
+        "H M L",
+        "to the top, middle, bottom of what the window shows",
+    ),
     ("l Enter", "read the post, or show all of a subscription's"),
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
@@ -101,6 +105,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("0 ^ $  { }", "the line's start, first word, end; by block"),
     ("gg G  C-d C-u", "top, bottom; half a page down, up"),
+    (
+        "H M L",
+        "to the top, middle, bottom of what the window shows",
+    ),
     ("Space Space  C-f C-b", "a page down, down, up"),
     ("]] [[", "the next, the previous heading"),
     ("C-e C-y", "the window alone, a line down, up"),
@@ -1541,6 +1549,31 @@ impl App {
             }
             return Ok(());
         }
+        // H, M and L put the cursor at the top, middle and bottom of what the window shows.
+        // With a count, H and L go that many lines in from the edge.
+        let place = match (prefix, control, code) {
+            (None, false, KeyCode::Char('H')) => Some(Place::High),
+            (None, false, KeyCode::Char('M')) => Some(Place::Middle),
+            (None, false, KeyCode::Char('L')) => Some(Place::Low),
+            _ => None,
+        };
+        if let Some(place) = place {
+            let line = |top: usize, height: usize, lines: usize| {
+                place.line(top, height, lines, count.unwrap_or(1))
+            };
+            if let Some(links) = &mut self.links {
+                links.move_to(line(links.top, links.height, links.items.len()));
+            } else if let Some(reader) = &mut self.reader {
+                reader.put(line(reader.top, reader.height, reader.line_count()), 0);
+            } else if let Some(browsing) = &mut self.browsing {
+                browsing.move_to(line(browsing.top, browsing.height, browsing.items.len()));
+            } else if let Some(results) = &mut self.results {
+                results.move_to(line(results.top, results.height, results.hits.len()));
+            } else {
+                self.jump_to(line(self.top, self.height, self.rows.len()));
+            }
+            return Ok(());
+        }
         // A key that's pressed twice, or a bracket and its letter, repeats as one key does.
         let pair = matches!(
             (prefix, code),
@@ -2938,6 +2971,38 @@ impl Links {
             ..area
         };
         frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+/// A place in what a window shows, for the cursor to go to.
+#[derive(Clone, Copy)]
+enum Place {
+    High,
+    Middle,
+    Low,
+}
+
+impl Place {
+    /// The line this is, in a window `height` lines tall whose first is `top`, over `lines`
+    /// lines. The top and bottom are as near the edge as the cursor is let, or `count` lines
+    /// in when that's further.
+    fn line(self, top: usize, height: usize, lines: usize, count: usize) -> usize {
+        let shown = height.min(lines.saturating_sub(top)).max(1);
+        let last = top + shown - 1;
+        let off = SCROLL_OFF.min(shown.saturating_sub(1) / 2);
+        let within = count.saturating_sub(1);
+        // At the text's own start or end there's no margin to keep.
+        let from_top = if top == 0 { within } else { within.max(off) };
+        let from_end = if last + 1 >= lines {
+            within
+        } else {
+            within.max(off)
+        };
+        match self {
+            Place::High => (top + from_top).min(last),
+            Place::Middle => top + (shown - 1) / 2,
+            Place::Low => last.saturating_sub(from_end).max(top),
+        }
     }
 }
 
@@ -4486,6 +4551,57 @@ mod tests {
         keys(&mut app, "q bfor y");
         let shown = screen(&mut app).join("\n");
         assert!(shown.contains("For you"), "{shown}");
+    }
+
+    #[test]
+    fn the_cursor_goes_to_the_top_middle_and_bottom_of_the_window() {
+        // A window of ten lines over thirty, from the tenth: the margin is kept inside it.
+        let off = SCROLL_OFF.min(4);
+        assert_eq!(Place::High.line(10, 10, 30, 1), 10 + off);
+        assert_eq!(Place::Middle.line(10, 10, 30, 1), 14);
+        assert_eq!(Place::Low.line(10, 10, 30, 1), 19 - off);
+        // At the text's start and end the edge itself, and a count goes in from it.
+        assert_eq!(Place::High.line(0, 10, 30, 1), 0);
+        assert_eq!(Place::Low.line(20, 10, 30, 1), 29);
+        assert_eq!(Place::High.line(0, 10, 30, 3), 2);
+        assert_eq!(Place::Low.line(20, 10, 30, 3), 27);
+        // Fewer lines than the window: the middle and bottom are the text's.
+        assert_eq!(Place::Middle.line(0, 10, 3, 1), 1);
+        assert_eq!(Place::Low.line(0, 10, 3, 1), 2);
+        assert_eq!(Place::Low.line(0, 10, 0, 1), 0);
+        // In a list of links, and in the outline.
+        let mut app = app();
+        let fetched = Fetched {
+            posts: (1..=5)
+                .map(|n| post(&format!("s{n}"), &format!("Story {n}"), n, ""))
+                .collect(),
+            ..Default::default()
+        };
+        let done = Done::Browsed {
+            title: Some("Hacker News".into()),
+            input: "https://news.ycombinator.com/rss".into(),
+            result: Ok((String::new(), fetched)),
+        };
+        app.jobs.done_sender().send(done).unwrap();
+        while app.browsing.is_none() {
+            app.tick().unwrap();
+        }
+        screen(&mut app);
+        let at = |app: &App| app.browsing.as_ref().unwrap().cursor;
+        keys(&mut app, "L");
+        assert_eq!(at(&app), 4);
+        keys(&mut app, "M");
+        assert_eq!(at(&app), 2);
+        keys(&mut app, "H");
+        assert_eq!(at(&app), 0);
+        keys(&mut app, "2L");
+        assert_eq!(at(&app), 3);
+        keys(&mut app, "q");
+        screen(&mut app);
+        keys(&mut app, "L");
+        assert_eq!(app.cursor, app.rows.len() - 1);
+        keys(&mut app, "H");
+        assert_eq!(app.cursor, 0);
     }
 
     #[test]
