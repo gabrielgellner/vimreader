@@ -14,6 +14,7 @@ pub mod graphics;
 pub mod jobs;
 mod jump;
 pub mod layout;
+mod picker;
 mod reader;
 pub mod run;
 mod theme;

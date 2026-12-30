@@ -25,6 +25,7 @@ use crate::graphics;
 use crate::jobs::{Done, Jobs};
 use crate::jump::Jump;
 use crate::layout::{Pictures, Target, fit, lay_out, wrap};
+use crate::picker::{Item, Picker};
 use crate::reader::{Reader, Shown, View};
 use crate::theme;
 
@@ -56,6 +57,10 @@ const HELP: &[(&str, &str)] = &[
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
+    (
+        "Space b",
+        "choose what to look through by typing: a source, or the blog of the page being read",
+    ),
     (
         ":browse hn",
         "look through Hacker News, another source, or any site: nothing is subscribed",
@@ -214,6 +219,8 @@ pub struct App {
     /// What `:search` found in every post, as a list over the outline.
     results: Option<Results>,
     /// A source's links being looked through, under whatever is being read from it.
+    /// A list to choose from by typing, over everything else.
+    picker: Option<Picker<Pick>>,
     browsing: Option<Browsing>,
     /// The lists the one being looked through was reached from, to come back to.
     browsed: Vec<Browsing>,
@@ -436,6 +443,7 @@ impl App {
             jump: None,
             finding: None,
             results: None,
+            picker: None,
             browsing: None,
             browsed: Vec::new(),
             been: Vec::new(),
@@ -1405,6 +1413,10 @@ impl App {
         }
         self.status.clear();
         self.asking = None;
+        if self.picker.is_some() {
+            self.key_in_picker(code, control);
+            return Ok(());
+        }
         if self.jump.is_some() {
             self.key_in_jump(code);
             return Ok(());
@@ -1466,6 +1478,11 @@ impl App {
             match code {
                 KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
                 KeyCode::Char('?') => self.help = true,
+                // Space is the leader everywhere but in a page's list of links.
+                KeyCode::Char('b') if prefix == Some(' ') && !control => self.pick_source(),
+                KeyCode::Char(' ') if prefix.is_none() && !control && self.links.is_none() => {
+                    self.prefix = Some(' ');
+                }
                 _ if self.links.is_some() => self.key_in_links(code, control, prefix),
                 _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
                 _ if self.browsing.is_some() => self.key_in_browsing(code, control, prefix),
@@ -1580,31 +1597,100 @@ impl App {
     }
 
     /// A key in the list of what a search of every post found.
+    /// The sources there are, from the file and the usual ones.
+    fn sources(&mut self) -> Option<Vec<Source>> {
+        match self.feeds_file.as_ref().map(FeedsFile::sources) {
+            Some(Ok(sources)) => Some(sources),
+            Some(Err(error)) => {
+                self.status = error.to_string();
+                None
+            }
+            None => Some(Source::usual()),
+        }
+    }
+
+    /// What `:browse` with nothing said looks through while reading: the site of the link
+    /// under the cursor, or of the page a link led to.
+    fn browsable_here(&self) -> Option<String> {
+        let reader = self.reader.as_ref()?;
+        match reader.target() {
+            Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
+            _ if !reader.is_post() => reader.post.head.url.clone(),
+            _ => None,
+        }
+    }
+
+    /// Opens the list of what there is to look through, to choose from by typing: the blog
+    /// of the page being read first, when there is one, then the sources.
+    fn pick_source(&mut self) {
+        let Some(sources) = self.sources() else {
+            return;
+        };
+        let here = self.browsable_here().map(|address| Item {
+            label: format!("What else {} has", host_of(&address)),
+            detail: "this page's blog".to_string(),
+            pick: Pick::Browse(None, address),
+        });
+        let sources = sources.into_iter().map(|source| Item {
+            detail: host_of(&source.url),
+            pick: Pick::Browse(Some(source.title.clone()), source.url),
+            label: source.title,
+        });
+        let items = here.into_iter().chain(sources).collect();
+        self.picker = Some(Picker::new("Browse", items));
+    }
+
+    /// Keys in the list to choose from: what's typed narrows it.
+    fn key_in_picker(&mut self, code: KeyCode, control: bool) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Char('c' | 'g') if control => self.picker = None,
+            KeyCode::Down | KeyCode::Tab => picker.move_by(1),
+            KeyCode::Up | KeyCode::BackTab => picker.move_by(-1),
+            KeyCode::Char('n' | 'j') if control => picker.move_by(1),
+            KeyCode::Char('p' | 'k') if control => picker.move_by(-1),
+            KeyCode::Char('u') if control => {
+                while !picker.query.is_empty() {
+                    picker.pop();
+                }
+            }
+            KeyCode::Backspace => picker.pop(),
+            KeyCode::Char(character) if !control => picker.push(character),
+            KeyCode::Enter => {
+                // What's chosen, or with nothing by that name, what was typed as an address.
+                let typed = picker.query.trim().to_string();
+                let pick = match picker.chosen() {
+                    Some(item) => Some(item.pick.clone()),
+                    None if typed.contains('.') => Some(Pick::Browse(None, typed)),
+                    None => None,
+                };
+                self.picker = None;
+                match pick {
+                    Some(Pick::Browse(title, address)) => {
+                        self.status = format!("fetching {}", title.as_deref().unwrap_or(&address));
+                        self.jobs.browse(title, address);
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Fetches a source to look through: one by its name, the only one there is when nothing
     /// is said, or any site or feed by its address.
     fn browse_source(&mut self, what: &str) {
-        // With nothing said while reading: the site of the link under the cursor, or of the
-        // page a link led to, to see what else it has before subscribing.
-        let here = self
-            .reader
-            .as_ref()
-            .and_then(|reader| match reader.target() {
-                Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
-                _ if !reader.is_post() => reader.post.head.url.clone(),
-                _ => None,
-            });
-        if let (true, Some(address)) = (what.trim().is_empty(), here) {
+        // With nothing said while reading: what else the page's blog has, before subscribing.
+        if let (true, Some(address)) = (what.trim().is_empty(), self.browsable_here()) {
             self.status = format!("looking for a feed at {address}");
             self.jobs.browse(None, address);
             return;
         }
-        let sources = match self.feeds_file.as_ref().map(FeedsFile::sources) {
-            Some(Ok(sources)) => sources,
-            Some(Err(error)) => {
-                self.status = error.to_string();
-                return;
-            }
-            None => Source::usual(),
+        let Some(sources) = self.sources() else {
+            return;
         };
         let asked = what.trim().to_lowercase();
         let named = sources.iter().find(|source| source.name == asked);
@@ -2360,6 +2446,9 @@ impl App {
             let row = self.reader.as_ref().and_then(Reader::cursor_in_window);
             lookup.draw(frame, body, row.map(|(_, down)| down));
         }
+        if let Some(picker) = &mut self.picker {
+            picker.draw(frame, body);
+        }
         if self.help {
             draw_help(frame, body);
         }
@@ -2486,8 +2575,11 @@ impl App {
             draw_jump(frame, column, reader.top, jump);
         }
         // A window over the text hides the cursor with it.
-        let covered =
-            self.help || self.lookup.is_some() || self.jump.is_some() || self.finding.is_some();
+        let covered = self.help
+            || self.lookup.is_some()
+            || self.jump.is_some()
+            || self.finding.is_some()
+            || self.picker.is_some();
         if let Some((across, down)) = reader.cursor_in_window().filter(|_| !covered) {
             let across = across.min(column.width.saturating_sub(1));
             frame.set_cursor_position(Position::new(column.x + across, column.y + down));
@@ -2641,6 +2733,13 @@ impl Links {
         };
         frame.render_widget(Paragraph::new(lines), area);
     }
+}
+
+/// What choosing a line of the list to choose from does.
+#[derive(Clone)]
+enum Pick {
+    /// Look through a feed, by the name it has here if it has one, and its address.
+    Browse(Option<String>, String),
 }
 
 /// A source being looked through: what its feed has now, each a link to someone's page.
@@ -3119,6 +3218,8 @@ mod tests {
             let code = match character {
                 '\n' => KeyCode::Enter,
                 '\x1b' => KeyCode::Esc,
+                '\x7f' => KeyCode::Backspace,
+                '\t' => KeyCode::Tab,
                 other => KeyCode::Char(other),
             };
             app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
@@ -4217,6 +4318,39 @@ mod tests {
             (app.prefix, app.reader.as_ref().unwrap().cursor.0),
             (None, line)
         );
+    }
+
+    #[test]
+    fn space_b_chooses_what_to_look_through() {
+        let mut app = app();
+        keys(&mut app, " b");
+        let shown = screen(&mut app);
+        let all = shown.join("\n");
+        assert!(all.contains(" Browse ") && all.contains("> _"), "{all}");
+        assert!(
+            all.contains("Hacker News") && all.contains("lobste.rs"),
+            "{all}"
+        );
+        // Typing narrows it, and keys that mean something elsewhere are letters here.
+        keys(&mut app, "lob");
+        let picker = app.picker.as_ref().unwrap();
+        assert_eq!(
+            picker.chosen().map(|item| item.label.as_str()),
+            Some("Lobsters")
+        );
+        keys(&mut app, "q");
+        assert!(app.picker.as_ref().unwrap().chosen().is_none());
+        assert!(!app.quit);
+        keys(&mut app, "\x7f\n");
+        assert!(app.picker.is_none());
+        assert_eq!(app.status, "fetching Lobsters");
+        // Esc leaves with nothing chosen, and in a page its blog is the first line.
+        keys(&mut app, " b\x1b");
+        assert!(app.picker.is_none());
+        let mut app = reading_links();
+        keys(&mut app, "\t\n b");
+        let first = app.picker.as_ref().unwrap().chosen().unwrap();
+        assert!(first.label.starts_with("What else "), "{}", first.label);
     }
 
     #[test]
