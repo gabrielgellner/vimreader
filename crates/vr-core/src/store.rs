@@ -121,6 +121,19 @@ pub const SHELF_FROM: f64 = 3.0;
 /// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries.
 pub const SUMMARY_FEED: usize = 1500;
 
+/// A post as far as what it links to goes.
+#[derive(Debug, Clone)]
+pub struct Linking {
+    pub feed_id: i64,
+    pub title: String,
+    pub published: i64,
+    pub read: bool,
+    pub html: String,
+}
+
+/// How long a site found to have no feed is taken to have none, in seconds: thirty days.
+const CHECK_KEPT: i64 = 30 * 24 * 60 * 60;
+
 /// How long an opened link is remembered, in seconds: a year.
 const OPENED_KEPT: i64 = 365 * 24 * 60 * 60;
 
@@ -156,6 +169,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS posts_unindex AFTER DELETE ON posts BEGIN
     DELETE FROM posts_fts WHERE rowid = old.id;
 END;
+CREATE TABLE IF NOT EXISTS checked (
+    site TEXT PRIMARY KEY,
+    feed TEXT NOT NULL,
+    at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS passed (
+    site TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS opened (
     url TEXT PRIMARY KEY,
     at  INTEGER NOT NULL
@@ -587,6 +608,69 @@ impl Store {
             params![name, value],
         )?;
         Ok(())
+    }
+
+    /// Every post, as what it links to is counted from: its text, whole where that was fetched.
+    pub fn linking(&self) -> Result<Vec<Linking>> {
+        let mut statement = self.conn.prepare(
+            "SELECT feed_id, title, published, read_at IS NOT NULL,
+                    COALESCE(NULLIF(full_html, ''), html)
+             FROM posts",
+        )?;
+        let posts = statement
+            .query_map([], |row| {
+                Ok(Linking {
+                    feed_id: row.get(0)?,
+                    title: row.get(1)?,
+                    published: row.get(2)?,
+                    read: row.get(3)?,
+                    html: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(posts)
+    }
+
+    /// Notes whether a site was found to have a feed, and where.
+    pub fn set_checked(&self, site: &str, feed: Option<&str>, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO checked (site, feed, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (site) DO UPDATE SET feed = excluded.feed, at = excluded.at",
+            params![site, feed.unwrap_or(""), now],
+        )?;
+        Ok(())
+    }
+
+    /// The sites looked at for a feed, each with the feed's address or none. One found to
+    /// have none is forgotten after a while, and so looked at again: sites change, and a
+    /// fetch can fail for a day.
+    pub fn checked(&self, now: i64) -> Result<std::collections::HashMap<String, Option<String>>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT site, feed FROM checked WHERE feed != '' OR at > ?1")?;
+        let sites = statement
+            .query_map([now - CHECK_KEPT], |row| {
+                let feed: String = row.get(1)?;
+                Ok((row.get(0)?, (!feed.is_empty()).then_some(feed)))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(sites)
+    }
+
+    /// Passes a site over: it's not suggested again.
+    pub fn set_passed(&self, site: &str) -> Result<()> {
+        self.conn
+            .execute("INSERT OR IGNORE INTO passed (site) VALUES (?1)", [site])?;
+        Ok(())
+    }
+
+    /// The sites passed over.
+    pub fn passed(&self) -> Result<std::collections::HashSet<String>> {
+        let mut statement = self.conn.prepare("SELECT site FROM passed")?;
+        let sites = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(sites)
     }
 
     /// Notes that a link from a source was opened, so the queue doesn't offer it again. What

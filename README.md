@@ -148,6 +148,14 @@ A link with a muted word or phrase in its title is left out, and the count of th
 Only whole words count, in any case: `trump` leaves "A trumpet lesson" alone. A blog looked
 through by its address is shown whole.
 
+`Space e` (or `:elsewhere`) lists the sites your blogs link to, counted from the posts already
+fetched: first those more than one blog links to, then those found to have a feed, then those
+linked from posts you read. Under each is the newest post that links there. `Enter` lists what the
+site has lately, to look through as any source; `p` reads the page that was linked to; `a`
+subscribes; `d` passes the site over for good. Subscriptions aren't listed, nor reference works,
+shops, code hosts and social networks. Each time it's opened, up to forty sites not yet looked
+at are looked at for a feed behind the list, and one with none is dropped.
+
 `:search <words>` lists every post that has the words, in its title or its text, the best match
 first, with the line that matched. `/` in the outline narrows it by the titles of blogs and posts.
 
