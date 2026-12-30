@@ -56,6 +56,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   beside the match. `Enter` takes the nearest.
 - `/` searches the post as you type, with a letter beside each match in sight to jump by. `n` and
   `N` go to the next and the previous, and `Esc` puts the search away.
+- `]]` and `[[` go to the next and the previous heading, and `]b` and `[b` to the next and the
+  previous post from the same blog.
+- `Space` is the leader key. `Space Space` goes a page down, as `C-f` does.
 - `zt`, `zz` and `zb` put the cursor's line at the window's top, middle and bottom.
 - `:set nu rnu` numbers the lines down the left, counted from the cursor as in Vim, in a post and
   in the outline. `:set nonu nornu` takes them away. What's set is kept.
