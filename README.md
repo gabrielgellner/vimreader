@@ -28,6 +28,10 @@ url = "dynomight.net"        # a site, or its feed's own address
 [[feed]]
 url = "https://simonwillison.net/atom/everything/"
 title = "Simon Willison"     # shown in place of the feed's own title
+
+[[feed]]
+url = "theangrygm.com"
+full_text = true             # read its posts from their own pages; false for never
 ```
 
 Whatever it lists that isn't subscribed to yet is subscribed to at start, on `:sync`, and by
@@ -55,7 +59,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   cited are taken out of the post's end.
 - `K` shows what the word under the cursor means: from the dictionaries macOS has, and from
   Wiktionary when they don't have it or it isn't macOS.
-- `f` switches between the feed's text and the full text from the post's page.
+- `f` switches between the feed's text and the full text from the post's page. A feed that only
+  carries summaries is noticed, and the articles of its newest posts are fetched with the feed,
+  as are posts that break off at "Read more". `full_text` in `feeds.toml` overrides the guess.
 
 The database is `vimreader.db` in `$VIMREADER_DATA`, or `~/.local/share/vimreader`.
 

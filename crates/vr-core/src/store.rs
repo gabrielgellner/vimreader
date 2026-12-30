@@ -29,6 +29,9 @@ pub struct Feed {
     pub last_modified: Option<String>,
     /// Why the last fetch failed, if it did.
     pub last_error: Option<String>,
+    /// Whether its posts are read from their own pages, when `feeds.toml` says. When it
+    /// doesn't, they are if the feed looks to carry summaries.
+    pub full_text: Option<bool>,
 }
 
 /// A post without its text, for lists.
@@ -59,6 +62,9 @@ pub struct Post {
 pub struct Store {
     conn: Connection,
 }
+
+/// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries.
+pub const SUMMARY_FEED: usize = 1500;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS feeds (
@@ -110,7 +116,12 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         // Columns added since the first databases were made.
-        for (table, column) in [("feeds", "source"), ("posts", "full_html")] {
+        for (table, column) in [
+            ("feeds", "source"),
+            ("posts", "full_html"),
+            ("feeds", "full_text"),
+            ("posts", "full_tried"),
+        ] {
             let there = conn
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
                 .exists([table, column])?;
@@ -153,7 +164,8 @@ impl Store {
 
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, url, site_url, title, etag, last_modified, last_error, source FROM feeds",
+            "SELECT id, url, site_url, title, etag, last_modified, last_error, source, full_text
+             FROM feeds",
         )?;
         let feeds = statement
             .query_map([], |row| {
@@ -166,6 +178,9 @@ impl Store {
                     last_modified: row.get(5)?,
                     last_error: row.get(6)?,
                     source: row.get(7)?,
+                    full_text: row
+                        .get::<_, Option<String>>(8)?
+                        .map(|choice| choice == "yes"),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -298,6 +313,79 @@ impl Store {
         Ok(())
     }
 
+    /// Notes that a post's page was fetched and no article found on it, so it isn't fetched
+    /// ahead again.
+    pub fn set_full_tried(&self, post_id: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE posts SET full_tried = ?2 WHERE id = ?1",
+            params![post_id, now.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// What `feeds.toml` says of reading a feed's posts from their pages, or that it says
+    /// nothing.
+    pub fn set_full_text(&self, feed_id: i64, choice: Option<bool>) -> Result<()> {
+        let choice = choice.map(|yes| if yes { "yes" } else { "no" });
+        self.conn.execute(
+            "UPDATE feeds SET full_text = ?2 WHERE id = ?1",
+            params![feed_id, choice],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a feed's posts are read from their own pages: as `feeds.toml` says, or else
+    /// when the longest text any of them came with is too short to be a post.
+    pub fn reads_pages(&self, feed_id: i64) -> Result<bool> {
+        let choice: Option<String> = self.conn.query_row(
+            "SELECT full_text FROM feeds WHERE id = ?1",
+            [feed_id],
+            |row| row.get(0),
+        )?;
+        Ok(match choice.as_deref() {
+            Some(choice) => choice == "yes",
+            None => self.longest_text(feed_id)? < SUMMARY_FEED,
+        })
+    }
+
+    /// The newest few of a feed's posts whose pages are worth fetching for their articles and
+    /// haven't been: all of them in a feed of summaries, and in a feed of whole posts those
+    /// that break off. Each with its page's address.
+    pub fn articles_wanted(&self, feed_id: i64, newest: usize) -> Result<Vec<(i64, String)>> {
+        let choice: Option<String> = self.conn.query_row(
+            "SELECT full_text FROM feeds WHERE id = ?1",
+            [feed_id],
+            |row| row.get(0),
+        )?;
+        if choice.as_deref() == Some("no") {
+            return Ok(Vec::new());
+        }
+        let every = self.reads_pages(feed_id)?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, url, html, full_html IS NULL AND full_tried IS NULL FROM posts
+             WHERE feed_id = ?1 ORDER BY published DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![feed_id, newest as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?;
+        let mut wanted = Vec::new();
+        for row in rows {
+            let (id, url, html, missing) = row?;
+            if let Some(url) = url
+                && missing
+                && (every || crate::doc::breaks_off(&html))
+            {
+                wanted.push((id, url));
+            }
+        }
+        Ok(wanted)
+    }
+
     /// The length of the longest text any of a feed's posts came with. A feed whose longest is
     /// short carries summaries, not articles.
     pub fn longest_text(&self, feed_id: i64) -> Result<usize> {
@@ -350,7 +438,7 @@ fn head_from_row(row: &rusqlite::Row) -> rusqlite::Result<PostHead> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fetch::NewPost;
+    use crate::fetch::{Fetched, NewPost};
 
     fn post(guid: &str, title: &str, published: Option<i64>) -> NewPost {
         NewPost {
@@ -361,6 +449,64 @@ mod tests {
             published,
             html: "<p>text</p>".into(),
         }
+    }
+
+    #[test]
+    fn the_pages_worth_fetching_ahead() {
+        let mut store = Store::in_memory().unwrap();
+        let with = |guid: &str, published, html: &str| NewPost {
+            url: Some(format!("https://a.example/{guid}")),
+            html: html.into(),
+            ..post(guid, guid, Some(published))
+        };
+        let long = "<p>word</p>".repeat(200);
+        let fetch = |posts| Fetched {
+            posts,
+            ..Default::default()
+        };
+        // A feed of summaries: the newest few, whatever they say.
+        let (short, _) = store
+            .add_feed("https://a.example/s", "S", None, None)
+            .unwrap();
+        let posts = (1..=5)
+            .map(|n| with(&format!("s{n}"), n, "<p>A teaser.</p>"))
+            .collect();
+        store.save_fetch(short, &fetch(posts), 100).unwrap();
+        assert!(store.reads_pages(short).unwrap());
+        let wanted = store.articles_wanted(short, 3).unwrap();
+        let addresses: Vec<&str> = wanted.iter().map(|(_, url)| &url[..]).collect();
+        assert_eq!(
+            addresses,
+            [
+                "https://a.example/s5",
+                "https://a.example/s4",
+                "https://a.example/s3"
+            ]
+        );
+        // Not one that has its article, nor one whose page had none.
+        store.set_full(wanted[0].0, "<p>All of it.</p>").unwrap();
+        store.set_full_tried(wanted[1].0, 100).unwrap();
+        assert_eq!(store.articles_wanted(short, 3).unwrap().len(), 1);
+        // And none when the file says the feed's own text is to be read.
+        store.set_full_text(short, Some(false)).unwrap();
+        assert!(store.articles_wanted(short, 3).unwrap().is_empty());
+        assert!(!store.reads_pages(short).unwrap());
+
+        // A feed of whole posts: only the one that breaks off, unless the file says all.
+        let (whole, _) = store
+            .add_feed("https://a.example/w", "W", None, None)
+            .unwrap();
+        let posts = vec![with("w1", 1, &long), with("w2", 2, "<p>It began […]</p>")];
+        store.save_fetch(whole, &fetch(posts), 100).unwrap();
+        assert!(!store.reads_pages(whole).unwrap());
+        let wanted = store.articles_wanted(whole, 3).unwrap();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].1, "https://a.example/w2");
+        store.set_full_text(whole, Some(true)).unwrap();
+        assert_eq!(store.articles_wanted(whole, 3).unwrap().len(), 2);
+        let feeds = store.feeds().unwrap();
+        let choice = |id| feeds.iter().find(|feed| feed.id == id).unwrap().full_text;
+        assert_eq!((choice(short), choice(whole)), (Some(false), Some(true)));
     }
 
     #[test]

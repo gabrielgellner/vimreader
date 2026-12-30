@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 use vr_core::dict::{self, Kind, Part};
-use vr_core::doc::{Doc, Inline};
+use vr_core::doc::{self, Doc, Inline};
 use vr_core::fetch::{Fetched, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, PostHead, Store, StoreError};
@@ -39,9 +39,6 @@ const TEXT_WIDTH: u16 = 76;
 const SCROLL_OFF: usize = 3;
 /// The most columns a dictionary entry's text is wrapped to.
 const ENTRY_WIDTH: usize = 68;
-/// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries, and its
-/// posts' own pages are fetched for their articles.
-const SUMMARY_FEED: usize = 1500;
 
 const HELP: &[(&str, &str)] = &[
     ("", "In the outline"),
@@ -216,6 +213,9 @@ pub fn subscribe(
         .unwrap_or_else(|| host_of(url));
     let source = entry.map(|entry| entry.url.as_str());
     let (id, _) = store.add_feed(url, &title, fetched.site_url.as_deref(), source)?;
+    if let Some(entry) = entry {
+        store.set_full_text(id, entry.full_text)?;
+    }
     let new = store.save_fetch(id, fetched, vr_core::now())?;
     Ok((id, title, new))
 }
@@ -233,10 +233,16 @@ pub fn not_subscribed(
         let known = feeds
             .iter()
             .find(|feed| feed.source.as_deref() == Some(&entry.url) || feed.url == entry.url);
-        match (known, &entry.title) {
-            (Some(feed), Some(title)) if feed.title != *title => store.set_title(feed.id, title)?,
-            (Some(_), _) => {}
-            (None, _) => missing.push(entry),
+        // What the file says of a feed there already is may have changed.
+        let Some(feed) = known else {
+            missing.push(entry);
+            continue;
+        };
+        if let Some(title) = entry.title.as_ref().filter(|title| feed.title != **title) {
+            store.set_title(feed.id, title)?;
+        }
+        if feed.full_text != entry.full_text {
+            store.set_full_text(feed.id, entry.full_text)?;
         }
     }
     Ok(missing)
@@ -609,6 +615,7 @@ impl App {
                 Done::Fetched { feed_id, outcome } => {
                     if let Ok(new) = save_outcome(&mut self.store, feed_id, outcome)? {
                         self.new_posts += new;
+                        self.fetch_ahead(feed_id)?;
                     }
                     self.pending = self.pending.saturating_sub(1);
                     if self.pending == 0 {
@@ -660,6 +667,9 @@ impl App {
                         }
                         Err(error) => {
                             self.no_article.insert(post_id);
+                            if post_id > 0 {
+                                self.store.set_full_tried(post_id, self.now)?;
+                            }
                             if let Some(page) = self.reader_mut(post_id).filter(|r| !r.is_post()) {
                                 page.note = format!("{error}. C-o goes back.");
                                 page.stale = true;
@@ -737,10 +747,16 @@ impl App {
                 feed_title = view.feed.title.clone();
             }
         }
-        // A feed of summaries: the article is on the post's page.
+        // A feed of summaries, or a post that breaks off: the article is on the post's page.
+        let choice = self
+            .feeds
+            .iter()
+            .find(|view| view.feed.id == post.head.feed_id)
+            .and_then(|view| view.feed.full_text);
         let summary = post.full_html.is_none()
             && !self.no_article.contains(&id)
-            && self.store.longest_text(post.head.feed_id)? < SUMMARY_FEED;
+            && choice != Some(false)
+            && (self.store.reads_pages(post.head.feed_id)? || doc::breaks_off(&post.html));
         let mut about = vec![feed_title.clone()];
         about.extend(post.author.clone().filter(|author| *author != feed_title));
         about.push(date(post.head.published));
@@ -805,6 +821,17 @@ impl App {
             width,
             ..body
         })
+    }
+
+    /// Fetches the articles of a feed's newest posts ahead of their being opened, when the
+    /// feed carries summaries or the posts break off, so opening one shows it at once.
+    fn fetch_ahead(&mut self, feed_id: i64) -> Result<()> {
+        let mut wanted = self.store.articles_wanted(feed_id, RECENT)?;
+        wanted.retain(|(id, _)| self.fetching.insert(*id));
+        if !wanted.is_empty() {
+            self.jobs.articles(wanted);
+        }
+        Ok(())
     }
 
     /// Fetches the article from the page of the post being read, in the background.
@@ -2177,6 +2204,7 @@ mod tests {
         let entry = Entry {
             url: "quiet.example".into(),
             title: None,
+            full_text: None,
         };
         subscribe(
             &mut store,
@@ -2369,7 +2397,8 @@ mod tests {
             missing,
             [Entry {
                 url: "new.example".into(),
-                title: None
+                title: None,
+                full_text: None,
             }]
         );
     }
