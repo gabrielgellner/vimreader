@@ -32,6 +32,8 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 /// How many posts an open subscription shows before it's opened all the way.
 const RECENT: usize = 3;
+/// The id the shelf has where a blog has its own: no blog's.
+const SHELF: i64 = 0;
 /// How far down a pinned blog's posts are looked through for ones not yet read.
 const PINNED_MOST: usize = 10;
 /// The widest the outline and a post's text are drawn.
@@ -53,6 +55,10 @@ const HELP: &[(&str, &str)] = &[
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
     ("< >", "the blog a level up, to pinned; down, to quiet"),
+    (
+        "S",
+        "put the post on the shelf to read later, or take it off; in a post too",
+    ),
     ("m  o", "mark read or not; open in the browser"),
     ("r  /", "fetch every subscription; search, Esc to clear"),
     ("", ""),
@@ -142,6 +148,8 @@ enum Row {
 enum Under {
     Feed(i64),
     Post(i64),
+    /// A post where it is on the shelf, and not under its blog.
+    Shelved(i64),
 }
 
 #[derive(PartialEq, Eq)]
@@ -174,6 +182,8 @@ pub struct App {
     /// and `relativenumber`.
     number: bool,
     relative: bool,
+    /// Whether the post being read was opened from the shelf, to come back to it there.
+    from_shelf: bool,
     /// The count typed before a key: `3` in `3j`.
     count: Option<usize>,
     /// The jump to text in sight that `s` started, while it's being typed.
@@ -386,6 +396,7 @@ impl App {
             prefix: None,
             number: false,
             relative: false,
+            from_shelf: false,
             count: None,
             jump: None,
             finding: None,
@@ -459,6 +470,9 @@ impl App {
     fn under(&self) -> Option<Under> {
         Some(match *self.rows.get(self.cursor)? {
             Row::Feed(feed) => Under::Feed(self.feeds[feed].feed.id),
+            Row::Post(feed, post) if self.feeds[feed].feed.id == SHELF => {
+                Under::Shelved(self.feeds[feed].posts[post].id)
+            }
             Row::Post(feed, post) => Under::Post(self.feeds[feed].posts[post].id),
         })
     }
@@ -480,6 +494,10 @@ impl App {
             return Ok(());
         };
         let feed = self.feeds[feed].feed.clone();
+        if feed.id == SHELF {
+            self.status = "the shelf stays where it is".to_string();
+            return Ok(());
+        }
         let level = feed.level.moved(up);
         if level == feed.level {
             self.status = format!("{} is {} already", feed.title, level.name());
@@ -506,6 +524,45 @@ impl App {
         // The cursor goes with the blog to where it now is.
         self.reload()?;
         self.rebuild(Some(Under::Feed(feed.id)));
+        Ok(())
+    }
+
+    /// Puts the shelf at the top of the outline as it now is, like a blog of the posts put
+    /// aside, or takes it away when nothing is. The outline's lines are to be made again
+    /// after.
+    fn put_shelf(&mut self) -> Result<()> {
+        self.feeds.retain(|view| view.feed.id != SHELF);
+        let posts = self.store.shelf()?;
+        if !posts.is_empty() {
+            let feed = Feed {
+                id: SHELF,
+                url: String::new(),
+                site_url: None,
+                title: "Shelf".to_string(),
+                source: None,
+                etag: None,
+                last_modified: None,
+                last_error: None,
+                full_text: None,
+                level: Level::Normal,
+            };
+            self.feeds.insert(0, FeedView { feed, posts });
+        }
+        Ok(())
+    }
+
+    /// Puts a post on the shelf to read later, or takes it off. It's dimmed under its blog
+    /// either way, so it isn't met there as if new.
+    fn toggle_shelved(&mut self, id: i64) -> Result<()> {
+        let on = self.store.shelf()?.iter().any(|head| head.id == id);
+        self.store.set_shelved(id, Some(!on), self.now)?;
+        if !on {
+            self.store.set_read(id, true)?;
+        }
+        self.status = match on {
+            true => "off the shelf".to_string(),
+            false => "on the shelf".to_string(),
+        };
         Ok(())
     }
 
@@ -543,6 +600,7 @@ impl App {
                         .cmp(&b.feed.title.to_lowercase())
                 })
         });
+        self.put_shelf()?;
         self.rebuild(under);
         Ok(())
     }
@@ -598,7 +656,12 @@ impl App {
         let find = |rows: &[Row], feeds: &[FeedView], wanted: Under| {
             rows.iter().position(|&row| match (row, wanted) {
                 (Row::Feed(feed), Under::Feed(id)) => feeds[feed].feed.id == id,
-                (Row::Post(feed, post), Under::Post(id)) => feeds[feed].posts[post].id == id,
+                (Row::Post(feed, post), Under::Post(id)) => {
+                    feeds[feed].feed.id != SHELF && feeds[feed].posts[post].id == id
+                }
+                (Row::Post(feed, post), Under::Shelved(id)) => {
+                    feeds[feed].feed.id == SHELF && feeds[feed].posts[post].id == id
+                }
                 _ => false,
             })
         };
@@ -608,7 +671,7 @@ impl App {
                 let feed = self
                     .feeds
                     .iter()
-                    .find(|view| view.posts.iter().any(|p| p.id == id))?;
+                    .find(|view| view.feed.id != SHELF && view.posts.iter().any(|p| p.id == id))?;
                 find(&self.rows, &self.feeds, Under::Feed(feed.feed.id))
             })
         });
@@ -667,7 +730,8 @@ impl App {
 
     /// Fetches every subscription, in the background.
     pub fn refresh(&mut self) {
-        let feeds: Vec<Feed> = self.feeds.iter().map(|view| view.feed.clone()).collect();
+        let subscribed = self.feeds.iter().filter(|view| view.feed.id != SHELF);
+        let feeds: Vec<Feed> = subscribed.map(|view| view.feed.clone()).collect();
         if feeds.is_empty() || self.pending > 0 {
             return;
         }
@@ -926,16 +990,26 @@ impl App {
         let mut under = None;
         for reader in stacked.into_iter().chain(self.reader.take()) {
             if reader.is_post() {
+                let id = reader.post.head.id;
                 if reader.width > 0 {
-                    self.store
-                        .set_position(reader.post.head.id, reader.position())?;
+                    self.store.set_position(id, reader.position())?;
+                    if reader.at_end() {
+                        // Read through: off the shelf, by itself.
+                        self.store.set_shelved(id, None, self.now)?;
+                    }
                 }
-                // The post it all started from is the first here.
-                under = under.or(Some(Under::Post(reader.post.head.id)));
+                // The post it all started from is the first here, where it was opened from.
+                let from = match std::mem::take(&mut self.from_shelf) {
+                    true => Under::Shelved(id),
+                    false => Under::Post(id),
+                };
+                under = under.or(Some(from));
             }
             Self::forget_pictures(&mut self.graphics, &reader);
         }
         if under.is_some() {
+            // What was read part-way is on the shelf now, and what was finished is off it.
+            self.put_shelf()?;
             self.rebuild(under);
         }
         Ok(())
@@ -1027,7 +1101,8 @@ impl App {
             return Ok(());
         };
         let id = reader.post.head.id;
-        let neighbour = self.feeds.iter().find_map(|view| {
+        let blogs = self.feeds.iter().filter(|view| view.feed.id != SHELF);
+        let neighbour = blogs.into_iter().find_map(|view| {
             let at = view.posts.iter().position(|head| head.id == id)?;
             let next = if forward {
                 at.checked_add(1)?
@@ -1076,6 +1151,7 @@ impl App {
         let under = match self.under() {
             Some(Under::Feed(id)) => format!("feed:{id}"),
             Some(Under::Post(id)) => format!("post:{id}"),
+            Some(Under::Shelved(id)) => format!("shelf:{id}"),
             None => String::new(),
         };
         self.store.set_setting("under", &under)
@@ -1104,6 +1180,7 @@ impl App {
             let id = id.parse().ok()?;
             Some(match kind {
                 "feed" => Under::Feed(id),
+                "shelf" => Under::Shelved(id),
                 _ => Under::Post(id),
             })
         });
@@ -1537,7 +1614,9 @@ impl App {
                 match self.rows.get(self.cursor) {
                     Some(&Row::Post(feed, post)) => {
                         let id = self.feeds[feed].posts[post].id;
+                        let from_shelf = self.feeds[feed].feed.id == SHELF;
                         self.open_post(id)?;
+                        self.from_shelf = from_shelf;
                     }
                     Some(&Row::Feed(feed)) => {
                         let all = self.fold(feed) == Fold::All;
@@ -1563,10 +1642,22 @@ impl App {
             }
             (None, KeyCode::Char('m')) => {
                 if let Some(&Row::Post(feed, post)) = self.rows.get(self.cursor) {
-                    let head = &mut self.feeds[feed].posts[post];
-                    head.read = !head.read;
-                    self.store.set_read(head.id, head.read)?;
+                    let head = &self.feeds[feed].posts[post];
+                    let (id, read) = (head.id, !head.read);
+                    self.store.set_read(id, read)?;
+                    // Where it is under its blog, and where it is on the shelf.
+                    for view in &mut self.feeds {
+                        let same = view.posts.iter_mut().filter(|head| head.id == id);
+                        same.for_each(|head| head.read = read);
+                    }
                     self.move_by(1);
+                }
+            }
+            (None, KeyCode::Char('S')) => {
+                if let Some(&Row::Post(feed, post)) = self.rows.get(self.cursor) {
+                    let id = self.feeds[feed].posts[post].id;
+                    self.toggle_shelved(id)?;
+                    self.reload()?;
                 }
             }
             (None, KeyCode::Char('r')) => self.refresh(),
@@ -1715,6 +1806,16 @@ impl App {
                 let url = reader.post.head.url.clone();
                 self.browse(url);
             }
+            (None, KeyCode::Char('S')) => {
+                // The post, and not a page a link led to from it.
+                match self.back.first().unwrap_or(reader) {
+                    post if post.is_post() => {
+                        let id = post.post.head.id;
+                        self.toggle_shelved(id)?;
+                    }
+                    _ => self.status = "only a post from a blog goes on the shelf".to_string(),
+                }
+            }
             (None, KeyCode::Char('m')) if reader.is_post() => {
                 // Not read after all: back to the outline with the post as it was.
                 let id = reader.post.head.id;
@@ -1834,6 +1935,10 @@ impl App {
                 Some(feed) => {
                     self.close_reader()?;
                     let feed = self.feeds[feed].feed.clone();
+                    if feed.id == SHELF {
+                        self.status = "the shelf isn't a subscription".to_string();
+                        return Ok(());
+                    }
                     self.status = format!("unsubscribed from {}", feed.title);
                     self.store.remove_feed(feed.id)?;
                     // Out of the file too, or the next start would subscribe to it again.
@@ -1936,6 +2041,8 @@ impl App {
                 };
                 let (when, when_style) = match (&view.feed.last_error, view.posts.first()) {
                     (Some(_), _) => ("fetch failed".to_string(), Style::new().fg(theme::WARN)),
+                    // The shelf has no age, and no count: it's only there.
+                    _ if view.feed.id == SHELF => (String::new(), theme::faint()),
                     (None, Some(post)) => (age(self.now, post.published), theme::faint()),
                     (None, None) => ("—".to_string(), theme::faint()),
                 };
@@ -2569,9 +2676,13 @@ mod tests {
         assert_eq!(first[3].trim(), "Paragraph 0");
         keys(&mut app, " jq");
         assert!(app.reader.is_none());
-        let id = app.feeds[0].posts[0].id;
-        assert!(app.feeds[0].posts[0].read);
-        assert_eq!(app.cursor, 1);
+        // Left part-way, it's on the shelf, which is now the outline's first line. The
+        // cursor is still on it under its blog.
+        assert_eq!(app.feeds[0].feed.title, "Shelf");
+        let id = app.feeds[1].posts[0].id;
+        assert_eq!(app.feeds[0].posts[0].id, id);
+        assert!(app.feeds[1].posts[0].read);
+        assert_eq!(app.rows[app.cursor], Row::Post(1, 0));
         assert!(app.store.post(id).unwrap().unwrap().position > 0.0);
 
         keys(&mut app, "l");
@@ -2589,7 +2700,7 @@ mod tests {
         );
         keys(&mut app, "m");
         assert!(
-            !app.feeds[0].posts[0].read,
+            !app.feeds[1].posts[0].read,
             "m in a post marks it not read and leaves"
         );
     }
@@ -3370,6 +3481,45 @@ mod tests {
         let feeds = app.store.feeds().unwrap();
         let alpha = feeds.iter().find(|feed| feed.title == "alpha").unwrap();
         assert_eq!(alpha.level, Level::Pinned);
+    }
+
+    #[test]
+    fn a_post_is_put_on_the_shelf_and_leaves_it_when_read() {
+        let mut app = app();
+        // S on a post of the second blog: the shelf is the first line, with the post, and
+        // the post is dimmed under its blog. Nothing says how many there are.
+        keys(&mut app, "JjS");
+        assert_eq!(app.status, "on the shelf");
+        let shown = screen(&mut app);
+        assert!(shown[0].trim_start().starts_with("▾ Shelf"), "{shown:?}");
+        assert_eq!(shown[0].trim(), "▾ Shelf");
+        let (shelf, post) = (&app.feeds[0], app.feeds[0].posts[0].clone());
+        assert_eq!((shelf.feed.id, shelf.posts.len()), (SHELF, 1));
+        assert!(post.read);
+        assert!(
+            matches!(app.rows[app.cursor], Row::Post(2, _)),
+            "the cursor stays under the blog"
+        );
+        // The shelf isn't a blog to move, fetch or drop.
+        keys(&mut app, "gg>");
+        assert_eq!(app.status, "the shelf stays where it is");
+        keys(&mut app, ":unsubscribe\n");
+        assert_eq!(app.status, "the shelf isn't a subscription");
+
+        // Opened from the shelf and read to its end, it's gone from it. This one is short.
+        keys(&mut app, "jl");
+        assert_eq!(app.reader.as_ref().unwrap().post.head.id, post.id);
+        screen(&mut app);
+        keys(&mut app, "q");
+        assert!(
+            app.feeds.iter().all(|view| view.feed.id != SHELF),
+            "read through, off it goes"
+        );
+
+        // S again takes one off that was put there.
+        keys(&mut app, "JjSS");
+        assert_eq!(app.status, "off the shelf");
+        assert!(app.feeds.iter().all(|view| view.feed.id != SHELF));
     }
 
     #[test]

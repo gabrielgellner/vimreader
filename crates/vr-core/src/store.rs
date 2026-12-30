@@ -114,6 +114,10 @@ pub struct Hit {
     pub snippet: String,
 }
 
+/// How far into a post, in blocks, it has to be left to be on the shelf without being asked:
+/// past a glance at how it starts.
+pub const SHELF_FROM: f64 = 3.0;
+
 /// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries.
 pub const SUMMARY_FEED: usize = 1500;
 
@@ -180,6 +184,7 @@ impl Store {
             ("posts", "full_tried"),
             ("posts", "indexed"),
             ("feeds", "level"),
+            ("posts", "shelved"),
         ] {
             let there = conn
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -383,6 +388,35 @@ impl Store {
         self.conn.execute(
             "UPDATE posts SET full_tried = ?2 WHERE id = ?1",
             params![post_id, now.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The posts put aside to read later, the last put there first: those shelved by hand,
+    /// and those left part-way down, which are there without being asked. A post taken off
+    /// by hand stays off.
+    pub fn shelf(&self) -> Result<Vec<PostHead>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, feed_id, title, url, published, read_at IS NOT NULL
+             FROM posts
+             WHERE (shelved IS NULL AND position >= ?1)
+                OR (shelved IS NOT NULL AND shelved != 'off')
+             ORDER BY COALESCE(CAST(NULLIF(shelved, 'off') AS INTEGER), read_at, 0) DESC,
+                      id DESC",
+        )?;
+        let heads = statement
+            .query_map([SHELF_FROM], head_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(heads)
+    }
+
+    /// Puts a post on the shelf, takes it off to stay off, or with nothing leaves it to
+    /// where it was read to.
+    pub fn set_shelved(&self, post_id: i64, shelved: Option<bool>, now: i64) -> Result<()> {
+        let shelved = shelved.map(|on| if on { now.to_string() } else { "off".into() });
+        self.conn.execute(
+            "UPDATE posts SET shelved = ?2 WHERE id = ?1",
+            params![post_id, shelved],
         )?;
         Ok(())
     }
@@ -640,6 +674,53 @@ mod tests {
         assert!(titles(&mut store, "sandwich").is_empty());
         store.remove_feed(feed).unwrap();
         assert!(titles(&mut store, "pickles").is_empty());
+    }
+
+    #[test]
+    fn the_shelf_is_what_was_put_there_and_what_was_left_part_way() {
+        let mut store = Store::in_memory().unwrap();
+        let (feed, _) = store
+            .add_feed("https://a.example/f", "A", None, None)
+            .unwrap();
+        let posts = (1..=4)
+            .map(|n| post(&n.to_string(), &format!("Post {n}"), Some(n)))
+            .collect();
+        let fetched = Fetched {
+            posts,
+            ..Default::default()
+        };
+        store.save_fetch(feed, &fetched, 100).unwrap();
+        let id = |store: &Store, title: &str| {
+            let heads = store.post_heads().unwrap();
+            heads.iter().find(|head| head.title == title).unwrap().id
+        };
+        let titles = |store: &Store| -> Vec<String> {
+            store
+                .shelf()
+                .unwrap()
+                .into_iter()
+                .map(|head| head.title)
+                .collect()
+        };
+        assert!(titles(&store).is_empty());
+        // Put there by hand, the last first. Left well into it. Only glanced at.
+        store
+            .set_shelved(id(&store, "Post 1"), Some(true), 200)
+            .unwrap();
+        store
+            .set_shelved(id(&store, "Post 2"), Some(true), 300)
+            .unwrap();
+        store.set_position(id(&store, "Post 3"), 7.5).unwrap();
+        store.set_position(id(&store, "Post 4"), 1.2).unwrap();
+        assert_eq!(titles(&store), ["Post 2", "Post 1", "Post 3"]);
+        // Taken off by hand, one left part-way stays off. Left alone again, it's back.
+        store
+            .set_shelved(id(&store, "Post 3"), Some(false), 400)
+            .unwrap();
+        store.set_shelved(id(&store, "Post 2"), None, 400).unwrap();
+        assert_eq!(titles(&store), ["Post 1"]);
+        store.set_shelved(id(&store, "Post 3"), None, 400).unwrap();
+        assert_eq!(titles(&store), ["Post 1", "Post 3"]);
     }
 
     #[test]

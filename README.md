@@ -12,6 +12,10 @@ Home is an outline: every subscription, the one that published last on top, with
 folded under it. There are no unread counts and no flat list of everything. A post that has been
 read dims and stays where it is.
 
+`S` on a post puts it on the *Shelf*, a line at the top of the outline that folds like a blog, to
+read later. A post left part-way down is there without being asked, and a post read to its end
+leaves it. Nothing counts what's on it.
+
 Each blog has a level, moved with `<` and `>` on it: *pinned* blogs are above the rest in a fixed
 order, with every post shown until it's read; *quiet* ones are under the rest, on one line each
 until opened.
