@@ -63,6 +63,16 @@ pub struct Store {
     conn: Connection,
 }
 
+/// A post a search found.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub head: PostHead,
+    pub feed_title: String,
+    /// The words around the match in the post's text, with `\u{1}` before each matched word
+    /// and `\u{2}` after it.
+    pub snippet: String,
+}
+
 /// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries.
 pub const SUMMARY_FEED: usize = 1500;
 
@@ -92,6 +102,12 @@ CREATE TABLE IF NOT EXISTS posts (
     UNIQUE (feed_id, guid)
 );
 CREATE INDEX IF NOT EXISTS posts_by_feed ON posts (feed_id, published DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(
+    title, body, tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS posts_unindex AFTER DELETE ON posts BEGIN
+    DELETE FROM posts_fts WHERE rowid = old.id;
+END;
 CREATE TABLE IF NOT EXISTS settings (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -121,6 +137,7 @@ impl Store {
             ("posts", "full_html"),
             ("feeds", "full_text"),
             ("posts", "full_tried"),
+            ("posts", "indexed"),
         ] {
             let there = conn
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -235,7 +252,8 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             let mut update = transaction.prepare(
-                "UPDATE posts SET url = ?3, title = ?4, author = ?5, html = ?6
+                "UPDATE posts SET url = ?3, title = ?4, author = ?5, html = ?6,
+                        indexed = CASE WHEN title = ?4 AND html = ?6 THEN indexed END
                  WHERE feed_id = ?1 AND guid = ?2",
             )?;
             for post in &fetched.posts {
@@ -307,7 +325,7 @@ impl Store {
     /// Keeps the article fetched from a post's own page.
     pub fn set_full(&self, post_id: i64, html: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE posts SET full_html = ?2 WHERE id = ?1",
+            "UPDATE posts SET full_html = ?2, indexed = NULL WHERE id = ?1",
             params![post_id, html],
         )?;
         Ok(())
@@ -397,6 +415,67 @@ impl Store {
         Ok(longest.unwrap_or(0) as usize)
     }
 
+    /// Brings the index of every post's words up to date with the posts: those fetched or
+    /// changed since it was last done. The first time, that's all of them.
+    fn index(&mut self) -> Result<()> {
+        let transaction = self.conn.transaction()?;
+        {
+            let mut pending = transaction.prepare(
+                "SELECT id, title, COALESCE(full_html, html) FROM posts WHERE indexed IS NULL",
+            )?;
+            let mut forget = transaction.prepare("DELETE FROM posts_fts WHERE rowid = ?1")?;
+            let mut add = transaction
+                .prepare("INSERT INTO posts_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?;
+            let mut done = transaction.prepare("UPDATE posts SET indexed = '1' WHERE id = ?1")?;
+            let mut rows = pending.query([])?;
+            while let Some(row) = rows.next()? {
+                let (id, title, html): (i64, String, String) =
+                    (row.get(0)?, row.get(1)?, row.get(2)?);
+                forget.execute([id])?;
+                add.execute(params![id, title, crate::doc::plain_text(&html)])?;
+                done.execute([id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The posts that have every word asked for, in their title or their text, the best
+    /// match first. A word matches the words it starts, so `feed` finds `feeds`.
+    pub fn search(&mut self, words: &str, most: usize) -> Result<Vec<Hit>> {
+        self.index()?;
+        // Each word as a quoted string, so nothing typed is taken for the index's own syntax.
+        let query: Vec<String> = words
+            .split_whitespace()
+            .map(|word| word.replace('"', ""))
+            .filter(|word| !word.is_empty())
+            .map(|word| format!("\"{word}\"*"))
+            .collect();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT p.id, p.feed_id, p.title, p.url, p.published, p.read_at IS NOT NULL,
+                    f.title, snippet(posts_fts, 1, char(1), char(2), '…', 24)
+             FROM posts_fts
+             JOIN posts p ON p.id = posts_fts.rowid
+             JOIN feeds f ON f.id = p.feed_id
+             WHERE posts_fts MATCH ?1
+             ORDER BY bm25(posts_fts, 8.0, 1.0), p.published DESC
+             LIMIT ?2",
+        )?;
+        let hits = statement
+            .query_map(params![query.join(" "), most as i64], |row| {
+                Ok(Hit {
+                    head: head_from_row(row)?,
+                    feed_title: row.get(6)?,
+                    snippet: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(hits)
+    }
+
     /// What `:set` was last given for an option, if it ever was.
     pub fn setting(&self, name: &str) -> Result<Option<String>> {
         let mut statement = self
@@ -449,6 +528,64 @@ mod tests {
             published,
             html: "<p>text</p>".into(),
         }
+    }
+
+    #[test]
+    fn every_post_is_searched_by_its_words() {
+        let mut store = Store::in_memory().unwrap();
+        let with = |guid: &str, title: &str, html: &str| NewPost {
+            html: html.into(),
+            ..post(guid, title, Some(1))
+        };
+        let (feed, _) = store
+            .add_feed("https://a.example/f", "A blog", None, None)
+            .unwrap();
+        let posts = vec![
+            with(
+                "1",
+                "On feeds",
+                "<p>Why people don't use <b>feed</b> readers, at length.</p>",
+            ),
+            with(
+                "2",
+                "Lunch",
+                "<p>A sandwich. Nothing about readers of feeds, or \"quotes\".</p>",
+            ),
+            with("3", "Cafés", "<p>Coffee.</p>"),
+        ];
+        let fetched = Fetched {
+            posts,
+            ..Default::default()
+        };
+        store.save_fetch(feed, &fetched, 100).unwrap();
+        let titles = |store: &mut Store, words: &str| -> Vec<String> {
+            let hits = store.search(words, 10).unwrap();
+            hits.into_iter().map(|hit| hit.head.title).collect()
+        };
+        // In the title counts for more than in the text.
+        assert_eq!(titles(&mut store, "feed"), ["On feeds", "Lunch"]);
+        assert_eq!(titles(&mut store, "sandwich read"), ["Lunch"]);
+        assert_eq!(titles(&mut store, "cafe"), ["Cafés"]);
+        assert!(
+            titles(&mut store, "\"quotes\" AND (").len() <= 1,
+            "nothing typed is syntax"
+        );
+        assert!(titles(&mut store, "  ").is_empty());
+        let hit = &store.search("sandwich", 10).unwrap()[0];
+        assert_eq!(hit.feed_title, "A blog");
+        assert!(
+            hit.snippet.contains("\u{1}sandwich\u{2}"),
+            "{}",
+            hit.snippet
+        );
+
+        // A post's full text is searched once it's there, and a blog that's gone isn't.
+        let lunch = hit.head.id;
+        store.set_full(lunch, "<p>With pickles.</p>").unwrap();
+        assert_eq!(titles(&mut store, "pickles"), ["Lunch"]);
+        assert!(titles(&mut store, "sandwich").is_empty());
+        store.remove_feed(feed).unwrap();
+        assert!(titles(&mut store, "pickles").is_empty());
     }
 
     #[test]

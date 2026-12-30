@@ -18,7 +18,7 @@ use vr_core::dict::{self, Kind, Part};
 use vr_core::doc::{self, Doc, Inline};
 use vr_core::fetch::{Fetched, Outcome};
 use vr_core::opml;
-use vr_core::store::{Feed, PostHead, Store, StoreError};
+use vr_core::store::{Feed, Hit, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile};
 
 use crate::graphics;
@@ -39,6 +39,8 @@ const TEXT_WIDTH: u16 = 76;
 const SCROLL_OFF: usize = 3;
 /// The most columns a dictionary entry's text is wrapped to.
 const ENTRY_WIDTH: usize = 68;
+/// The most posts a search of every post lists.
+const MOST_HITS: usize = 200;
 
 const HELP: &[(&str, &str)] = &[
     ("", "In the outline"),
@@ -104,6 +106,10 @@ const HELP: &[(&str, &str)] = &[
         ":set nu rnu",
         "line numbers, from the cursor; nonu, nornu for off",
     ),
+    (
+        ":search <words>",
+        "every post with the words, the best match first",
+    ),
     ("q Esc", "back, or quit"),
 ];
 
@@ -168,6 +174,8 @@ pub struct App {
     count: Option<usize>,
     /// The jump to text in sight that `s` started, while it's being typed.
     jump: Option<Jump>,
+    /// What `:search` found in every post, as a list over the outline.
+    results: Option<Results>,
     /// A search of the post with `/`, while it's being typed.
     finding: Option<Finding>,
     help: bool,
@@ -373,6 +381,7 @@ impl App {
             count: None,
             jump: None,
             finding: None,
+            results: None,
             help: false,
             lookup: None,
             asking: None,
@@ -1137,9 +1146,10 @@ impl App {
             (None, KeyCode::Char('G')) | (Some('g'), KeyCode::Char('g'))
         );
         if let (Some(line), true) = (count, to_line) {
-            match &mut self.reader {
-                Some(reader) => reader.put(line.saturating_sub(1), 0),
-                None => self.move_to(line.saturating_sub(1)),
+            match (&mut self.reader, &mut self.results) {
+                (Some(reader), _) => reader.put(line.saturating_sub(1), 0),
+                (None, Some(results)) => results.move_to(line.saturating_sub(1)),
+                (None, None) => self.move_to(line.saturating_sub(1)),
             }
             return Ok(());
         }
@@ -1152,6 +1162,7 @@ impl App {
                 KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
                 KeyCode::Char('?') => self.help = true,
                 _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
+                _ if self.results.is_some() => self.key_in_results(code, control, prefix)?,
                 _ => self.key_in_outline(code, control, prefix)?,
             }
         }
@@ -1259,6 +1270,78 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    /// A key in the list of what a search of every post found.
+    #[allow(
+        clippy::match_same_arms,
+        reason = "a prefix's stray second key is dropped before the plain keys are tried"
+    )]
+    fn key_in_results(&mut self, code: KeyCode, control: bool, prefix: Option<char>) -> Result<()> {
+        let Some(results) = &mut self.results else {
+            return Ok(());
+        };
+        let half = (results.height / 2).max(1) as isize;
+        match (prefix, code) {
+            (Some('g'), KeyCode::Char('g')) => results.move_to(0),
+            (Some(_), _) => {}
+            (None, KeyCode::Char('d')) if control => results.move_by(half),
+            (None, KeyCode::Char('u')) if control => results.move_by(-half),
+            (None, KeyCode::Char('f')) if control => results.move_by(half * 2),
+            (None, KeyCode::Char('b')) if control => results.move_by(-half * 2),
+            (None, _) if control => {}
+            (None, KeyCode::Char('g')) => self.prefix = Some('g'),
+            (None, KeyCode::Char('j') | KeyCode::Down) => results.move_by(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => results.move_by(-1),
+            (None, KeyCode::Char('G')) => results.move_to(usize::MAX),
+            (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
+                if let Some(hit) = results.hits.get(results.cursor) {
+                    let (id, words) = (hit.head.id, results.words.clone());
+                    self.open_post(id)?;
+                    // The first of the words searched for is lit in the post, for n to go by.
+                    if let Some(reader) = &mut self.reader {
+                        reader.search = words.split_whitespace().next().map(str::to_string);
+                    }
+                }
+            }
+            (None, KeyCode::Char('o')) => {
+                let url = results
+                    .hits
+                    .get(results.cursor)
+                    .and_then(|hit| hit.head.url.clone());
+                self.browse(url);
+            }
+            (
+                None,
+                KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
+            ) => {
+                self.results = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Searches every post for words, and lists what has them all.
+    fn search(&mut self, words: &str) -> Result<()> {
+        if words.is_empty() {
+            self.status = "search for what? :search <words>".to_string();
+            return Ok(());
+        }
+        let hits = self.store.search(words, MOST_HITS)?;
+        if hits.is_empty() {
+            self.status = format!("no post has “{words}”");
+            return Ok(());
+        }
+        self.close_reader()?;
+        self.results = Some(Results {
+            words: words.to_string(),
+            hits,
+            cursor: 0,
+            top: 0,
+            height: 0,
+        });
+        Ok(())
     }
 
     /// A key while a search of the post is being typed. The cursor goes to the next match as
@@ -1632,6 +1715,7 @@ impl App {
             "sync" if self.feeds_file.is_none() => self.status = "no feeds.toml".to_string(),
             "sync" => self.sync()?,
             "set" | "se" => self.set_options(argument)?,
+            "search" | "s" | "grep" => self.search(argument)?,
             "add" => {
                 // With no address: the link under the cursor, or the page a link led to.
                 let here = self
@@ -1700,6 +1784,8 @@ impl App {
         let [body, bottom] = Self::split(frame.area());
         if self.reader.is_some() {
             self.draw_reader(frame, body);
+        } else if let Some(results) = &mut self.results {
+            results.draw(frame, body, self.now);
         } else {
             self.draw_outline(frame, body);
         }
@@ -1869,6 +1955,15 @@ impl App {
                     format!("{} — {}", reader.feed_title, reader.post.head.title),
                     false,
                 ),
+                None if self.results.is_some() => {
+                    let results = self.results.as_ref().expect("checked");
+                    let found = match results.hits.len() {
+                        MOST_HITS => format!("the best {MOST_HITS} posts"),
+                        1 => "1 post".to_string(),
+                        count => format!("{count} posts"),
+                    };
+                    (format!(":search {} — {found}", results.words), false)
+                }
                 None if !self.filter.is_empty() => (format!("/{}", self.filter), false),
                 None => (String::new(), false),
             },
@@ -1913,6 +2008,86 @@ fn repeats(code: KeyCode, control: bool) -> bool {
                 | KeyCode::PageUp
                 | KeyCode::PageDown
         ),
+    }
+}
+
+/// What a search of every post found, and where in the list the cursor is.
+struct Results {
+    words: String,
+    hits: Vec<Hit>,
+    cursor: usize,
+    top: usize,
+    /// How many hits the window showed when last drawn.
+    height: usize,
+}
+
+impl Results {
+    fn move_to(&mut self, hit: usize) {
+        self.cursor = hit.min(self.hits.len().saturating_sub(1));
+    }
+
+    fn move_by(&mut self, by: isize) {
+        self.move_to(self.cursor.saturating_add_signed(by));
+    }
+
+    /// Draws the hits, each as two lines: whose post it is and its title, and under them the
+    /// words around the match, with what matched lit.
+    fn draw(&mut self, frame: &mut Frame, area: Rect, now: i64) {
+        self.height = (area.height as usize / 3).max(1);
+        self.top = self.top.min(self.cursor);
+        self.top = self.top.max((self.cursor + 1).saturating_sub(self.height));
+        let width = area.width.saturating_sub(2).min(OUTLINE_WIDTH) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        for (index, hit) in self
+            .hits
+            .iter()
+            .enumerate()
+            .skip(self.top)
+            .take(self.height)
+        {
+            let when = age(now, hit.head.published);
+            let blog = format!("{}  ", hit.feed_title);
+            let room = width.saturating_sub(blog.width() + when.width() + 1);
+            let title = match hit.head.read {
+                true => theme::read(),
+                false => Style::new(),
+            };
+            let mut head = Line::from(vec![
+                Span::styled(blog, theme::feed()),
+                Span::styled(format!("{:room$}", fit(&hit.head.title, room)), title),
+                Span::styled(format!(" {when}"), theme::faint()),
+            ]);
+            // The snippet, cut to the line, with the matched words between their marks lit.
+            let mut snippet = vec![Span::raw("  ")];
+            let mut left = width.saturating_sub(2);
+            for (at, piece) in hit.snippet.split(['\u{1}', '\u{2}']).enumerate() {
+                // Cut only when it's too long: `fit` would fill the line out with spaces.
+                let piece = match piece.width() > left {
+                    true => fit(piece, left),
+                    false => piece.to_string(),
+                };
+                left = left.saturating_sub(piece.width());
+                let style = match at % 2 {
+                    1 => Style::new().fg(theme::TEXT).bg(theme::FOUND),
+                    _ => theme::faint(),
+                };
+                snippet.push(Span::styled(piece, style));
+            }
+            let mut snippet = Line::from(snippet);
+            if index == self.cursor {
+                head = head.patch_style(theme::cursor());
+                let pad = width.saturating_sub(snippet.width());
+                snippet.push_span(Span::raw(" ".repeat(pad)));
+                snippet = snippet.patch_style(Style::new().bg(theme::SURFACE0));
+            }
+            lines.extend([head, snippet, Line::raw("")]);
+        }
+        let area = Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 
@@ -2963,6 +3138,36 @@ mod tests {
         let app = App::new(app.store, Jobs::new()).unwrap();
         assert!(app.reader.is_none());
         assert_eq!(app.cursor, cursor);
+    }
+
+    #[test]
+    fn every_post_is_searched_from_the_command_line() {
+        let mut app = reading_links();
+        keys(&mut app, ":search zebra\n");
+        assert_eq!(app.status, "no post has “zebra”");
+        assert!(app.reader.is_some(), "and nothing else changes");
+        keys(&mut app, ":search noth another\n");
+        assert!(app.reader.is_none());
+        let shown = screen(&mut app);
+        assert!(shown[0].starts_with(" Linker  Links"), "{shown:?}");
+        assert!(
+            shown[1].contains("See the first one and another"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .last()
+                .unwrap()
+                .starts_with(" :search noth another — 1 post")
+        );
+        // Enter reads the post, with the first word lit for n, and q comes back to the list.
+        keys(&mut app, "\n");
+        let reader = app.reader.as_ref().unwrap();
+        assert_eq!(reader.search.as_deref(), Some("noth"));
+        keys(&mut app, "q");
+        assert!(app.reader.is_none() && app.results.is_some());
+        keys(&mut app, "q");
+        assert!(app.results.is_none());
     }
 
     #[test]
