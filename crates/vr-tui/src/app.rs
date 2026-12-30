@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -23,6 +24,7 @@ use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile, Source, is_muted};
 
 use crate::graphics;
+use crate::hints::{self, Menu, Place as KeyPlace};
 use crate::jobs::{Done, Jobs, QUEUE};
 use crate::jump::Jump;
 use crate::layout::{Pictures, Target, fit, lay_out, wrap};
@@ -218,7 +220,7 @@ enum Under {
     Shelved(i64),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Normal,
     Command(String),
@@ -244,6 +246,11 @@ pub struct App {
     new_posts: usize,
     /// `g` or `z`, waiting for its second key.
     prefix: Option<char>,
+    /// Since when it has waited, and whether what can follow it is shown yet.
+    prefix_since: Option<Instant>,
+    prefix_shown: bool,
+    /// What the word being typed on the `:` line could be.
+    menu: Menu,
     /// Whether lines are numbered down the left, and whether from the cursor: Vim's `number`
     /// and `relativenumber`.
     number: bool,
@@ -499,6 +506,9 @@ impl App {
             asked: 0,
             new_posts: 0,
             prefix: None,
+            prefix_since: None,
+            prefix_shown: false,
+            menu: Menu::default(),
             number: false,
             relative: false,
             from_shelf: false,
@@ -1181,6 +1191,16 @@ impl App {
             self.now = vr_core::now();
             self.reload()?;
         }
+        // A first key that has waited long enough is shown what can follow it.
+        match (self.prefix, self.prefix_since) {
+            (None, _) => (self.prefix_since, self.prefix_shown) = (None, false),
+            (Some(_), None) => self.prefix_since = Some(Instant::now()),
+            (Some(_), Some(since)) if !self.prefix_shown && since.elapsed() >= hints::DELAY => {
+                self.prefix_shown = true;
+                changed = true;
+            }
+            (Some(_), Some(_)) => {}
+        }
         Ok(changed)
     }
 
@@ -1562,6 +1582,8 @@ impl App {
             self.quit = true;
             return Ok(());
         }
+        // A first key that's still waiting after this one starts its wait again.
+        (self.prefix_since, self.prefix_shown) = (None, false);
         if self.help {
             self.help = false;
             return Ok(());
@@ -1600,7 +1622,7 @@ impl App {
             return Ok(());
         }
         if self.mode != Mode::Normal {
-            return self.key_in_prompt(code);
+            return self.key_in_prompt(code, control);
         }
         self.status.clear();
         self.asking = None;
@@ -1698,7 +1720,10 @@ impl App {
         };
         for _ in 0..times {
             match code {
-                KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+                KeyCode::Char(':') => {
+                    self.mode = Mode::Command(String::new());
+                    self.menu = Menu::of("", &self.source_names());
+                }
                 KeyCode::Char('?') => self.help = true,
                 // Space is the leader everywhere but in a page's list of links.
                 KeyCode::Char('b') if prefix == Some(' ') && !control => self.pick_source(),
@@ -1831,6 +1856,36 @@ impl App {
                 None
             }
             None => Some(Source::usual()),
+        }
+    }
+
+    /// The names `:browse` takes, each with its source's title, for the `:` line to list.
+    fn source_names(&self) -> Vec<(String, String)> {
+        let sources = match &self.feeds_file {
+            Some(file) => file.sources().unwrap_or_else(|_| Source::usual()),
+            None => Source::usual(),
+        };
+        let named = sources
+            .into_iter()
+            .map(|source| (source.name, source.title));
+        [(QUEUE.to_string(), "For you".to_string())]
+            .into_iter()
+            .chain(named)
+            .collect()
+    }
+
+    /// Where keys are being pressed, as far as what they mean goes.
+    fn key_place(&self) -> KeyPlace {
+        if self.links.is_some() {
+            KeyPlace::List
+        } else if self.reader.is_some() {
+            KeyPlace::Post
+        } else if self.browsing.is_some() || self.elsewhere.is_some() {
+            KeyPlace::List
+        } else if self.results.is_some() {
+            KeyPlace::Hits
+        } else {
+            KeyPlace::Outline
         }
     }
 
@@ -2761,7 +2816,27 @@ impl App {
         };
     }
 
-    fn key_in_prompt(&mut self, code: KeyCode) -> Result<()> {
+    fn key_in_prompt(&mut self, code: KeyCode, control: bool) -> Result<()> {
+        // On the : line Tab and C-n go on through what the word could be, and S-Tab and C-p
+        // back, each put in the line as it's chosen.
+        if let Mode::Command(line) = &mut self.mode {
+            let step = match code {
+                KeyCode::Tab => Some(true),
+                KeyCode::BackTab => Some(false),
+                KeyCode::Char('n') if control => Some(true),
+                KeyCode::Char('p') if control => Some(false),
+                _ => None,
+            };
+            if let Some(forward) = step {
+                if let Some(completed) = self.menu.step(line, forward) {
+                    *line = completed;
+                }
+                return Ok(());
+            }
+            if control {
+                return Ok(());
+            }
+        }
         match (&mut self.mode, code) {
             (Mode::Search, KeyCode::Esc) => {
                 self.filter.clear();
@@ -2789,6 +2864,9 @@ impl App {
             (Mode::Command(line), KeyCode::Char(c)) => line.push(c),
             _ => return Ok(()),
         }
+        if let Mode::Command(line) = &self.mode {
+            self.menu = Menu::of(line, &self.source_names());
+        }
         // The outline follows the search as it's typed, from its top.
         if self.reader.is_none()
             && matches!(code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc)
@@ -2804,6 +2882,8 @@ impl App {
     fn command(&mut self, line: &str) -> Result<()> {
         let (name, argument) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let argument = argument.trim();
+        // A command is known by enough of how it begins.
+        let name = hints::resolve(name).unwrap_or(name);
         match name {
             "" => {}
             "q" | "quit" => self.quit = true,
@@ -2933,6 +3013,12 @@ impl App {
         }
         if let Some(picker) = &mut self.picker {
             picker.draw(frame, body);
+        }
+        if let Mode::Command(line) = &self.mode {
+            hints::draw_command(frame, body, line, &self.menu);
+        }
+        if let (true, Some(first)) = (self.prefix_shown, self.prefix) {
+            hints::draw_after(frame, body, first, self.key_place());
         }
         if self.help {
             draw_help(frame, body);
@@ -3079,7 +3165,8 @@ impl App {
 
     fn draw_bottom(&self, frame: &mut Frame, area: Rect) {
         let (left, cursor) = match &self.mode {
-            Mode::Command(line) => (format!(":{line}"), true),
+            // The : line is a window of its own, over the middle.
+            Mode::Command(_) => (String::new(), false),
             Mode::Search => (format!("/{}", self.filter), true),
             Mode::Normal if self.finding.is_some() => {
                 let pattern = self.finding.as_ref().map_or("", |f| &f.jump.pattern);
@@ -5053,7 +5140,8 @@ mod tests {
         let mut app = app().with_feeds_file(file.clone());
         // Two blogs are tried, found from the addresses asked for.
         for name in ["liked", "ignored"] {
-            keys(&mut app, &format!(":try {name}.example\n"));
+            // As :try leaves it, without the real lookup that would answer first.
+            app.trying.insert(format!("{name}.example"));
             let fetched = Fetched {
                 title: Some(name.into()),
                 posts: vec![post(
@@ -5116,6 +5204,53 @@ mod tests {
             .unwrap();
         assert_eq!(kept.feed.trial, None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_command_line_lists_what_matches_and_tab_completes() {
+        let mut app = app();
+        keys(&mut app, ":s");
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains(" Command "), "{shown}");
+        for command in ["search <words>", "set <option>", "sync"] {
+            assert!(shown.contains(command), "{shown}");
+        }
+        assert!(!shown.contains("unsubscribe"), "{shown}");
+        // Tab puts the first in the line, and again the next; S-Tab goes back.
+        keys(&mut app, "\t\t");
+        assert_eq!(app.mode, Mode::Command("set".into()));
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.mode, Mode::Command("search".into()));
+        // What a command takes is listed after it: a source's name, with its title.
+        keys(&mut app, "\x1b:browse ae\t");
+        assert_eq!(app.mode, Mode::Command("browse aeon".into()));
+        keys(&mut app, "\x1b");
+        // Enough of a command's name runs it.
+        keys(&mut app, ":elsew\n");
+        assert!(app.elsewhere.is_some());
+    }
+
+    #[test]
+    fn a_first_key_that_waits_is_shown_what_can_follow() {
+        let mut app = app();
+        keys(&mut app, " ");
+        assert_eq!(app.prefix, Some(' '));
+        let before = screen(&mut app).join("\n");
+        assert!(!before.contains("elsewhere"), "nothing at once: {before}");
+        // The wait starts at the next tick, and is over a little later.
+        app.tick().unwrap();
+        std::thread::sleep(hints::DELAY + std::time::Duration::from_millis(20));
+        assert!(app.tick().unwrap(), "there's something new to draw");
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains(" Space "), "{shown}");
+        assert!(
+            shown.contains("browse: choose a source by typing"),
+            "{shown}"
+        );
+        // The second key is taken as ever, and the window goes.
+        keys(&mut app, "e");
+        assert!(app.elsewhere.is_some() && !app.prefix_shown);
     }
 
     #[test]
