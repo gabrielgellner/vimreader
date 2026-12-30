@@ -68,6 +68,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   cited are taken out of the post's end.
 - A box that opens (`<details>`) is shut, with `▸` before its summary. `za` or `Enter` on its line
   opens it.
+- `gl` lists the page's links: `Enter` reads one here, `o` opens it in the browser, `y` copies its
+  address and `a` subscribes to its site. `gy` in the text copies the address of the link under
+  the cursor, or the page's own.
 - `K` shows what the word under the cursor means: from the dictionaries macOS has, and from
   Wiktionary when they don't have it or it isn't macOS.
 - `f` switches between the feed's text and the full text from the post's page. A feed that only
