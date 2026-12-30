@@ -32,6 +32,8 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 /// How many posts an open subscription shows before it's opened all the way.
 const RECENT: usize = 3;
+/// How many places the outline's cursor has jumped from are kept to go back to.
+const JUMPS: usize = 50;
 /// The id the shelf has where a blog has its own: no blog's.
 const SHELF: i64 = 0;
 /// How far down a pinned blog's posts are looked through for ones not yet read.
@@ -54,6 +56,10 @@ const HELP: &[(&str, &str)] = &[
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
+    (
+        "C-o C-i",
+        "back to where the cursor was before gg, G or a line's number; forward",
+    ),
     ("< >", "the blog a level up, to pinned; down, to quiet"),
     (
         "S",
@@ -198,6 +204,10 @@ pub struct App {
     jump: Option<Jump>,
     /// What `:search` found in every post, as a list over the outline.
     results: Option<Results>,
+    /// What the outline's cursor was on before each jump, to go back through, and what it
+    /// went back from, to go forward through.
+    been: Vec<Under>,
+    ahead: Vec<Under>,
     /// The list of the page's links, when it's open over the page.
     links: Option<Links>,
     /// What was last copied, until the terminal has been handed it.
@@ -413,6 +423,8 @@ impl App {
             jump: None,
             finding: None,
             results: None,
+            been: Vec::new(),
+            ahead: Vec::new(),
             links: None,
             copied: None,
             help: false,
@@ -700,6 +712,47 @@ impl App {
 
     fn move_by(&mut self, by: isize) {
         self.move_to(self.cursor.saturating_add_signed(by));
+    }
+
+    /// A move far enough to want a way back: where the cursor was is kept for C-o.
+    fn jump_to(&mut self, row: usize) {
+        let from = self.under();
+        self.move_to(row);
+        if let Some(from) = from.filter(|&from| Some(from) != self.under()) {
+            self.been.push(from);
+            self.been.drain(..self.been.len().saturating_sub(JUMPS));
+            self.ahead.clear();
+        }
+    }
+
+    /// Back to where the cursor was before the last jump, or forward again. A place that's
+    /// gone, as a post taken off the shelf is, is passed over.
+    fn jump_back(&mut self, back: bool) {
+        loop {
+            let places = match back {
+                true => &mut self.been,
+                false => &mut self.ahead,
+            };
+            let Some(place) = places.pop() else {
+                self.status = match back {
+                    true => "nowhere further back".to_string(),
+                    false => "nowhere further forward".to_string(),
+                };
+                return;
+            };
+            let from = self.under();
+            self.rebuild(Some(place));
+            if self.under() == Some(place) {
+                let other = match back {
+                    true => &mut self.ahead,
+                    false => &mut self.been,
+                };
+                other.extend(from);
+                return;
+            }
+            // Not there any more: the cursor goes back to where it was, and the next is tried.
+            self.rebuild(from);
+        }
     }
 
     /// To the next subscription's line, or the previous one's.
@@ -1181,6 +1234,7 @@ impl App {
             Some(Under::Shelved(id)) => format!("shelf:{id}"),
             None => String::new(),
         };
+        self.store.set_setting("filter", &self.filter)?;
         self.store.set_setting("under", &under)
     }
 
@@ -1189,6 +1243,7 @@ impl App {
     fn restore(&mut self) -> Result<()> {
         let kept = |name| self.store.setting(name).map(Option::unwrap_or_default);
         let (folds, under, reading) = (kept("folds")?, kept("under")?, kept("reading")?);
+        self.filter = kept("filter")?;
         for fold in folds.split(',') {
             let Some((id, fold)) = fold.split_once(':') else {
                 continue;
@@ -1323,7 +1378,7 @@ impl App {
                 }
                 (Some(reader), _) => reader.put(line.saturating_sub(1), 0),
                 (None, Some(results)) => results.move_to(line.saturating_sub(1)),
-                (None, None) => self.move_to(line.saturating_sub(1)),
+                (None, None) => self.jump_to(line.saturating_sub(1)),
             }
             return Ok(());
         }
@@ -1675,7 +1730,7 @@ impl App {
         let half = (self.height / 2).max(1) as isize;
         let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
         match (prefix, code) {
-            (Some('g'), KeyCode::Char('g')) => self.move_to(0),
+            (Some('g'), KeyCode::Char('g')) => self.jump_to(0),
             (Some('z'), KeyCode::Char('a')) => {
                 let fold = self.feed_under().map(|feed| self.fold(feed));
                 self.set_fold(if fold == Some(Fold::Closed) {
@@ -1703,13 +1758,15 @@ impl App {
             (None, KeyCode::Char('u')) if control => self.move_by(-half),
             (None, KeyCode::Char('f')) if control => self.move_by(half * 2),
             (None, KeyCode::Char('b')) if control => self.move_by(-half * 2),
+            (None, KeyCode::Char('o')) if control => self.jump_back(true),
+            (None, KeyCode::Char('i')) if control => self.jump_back(false),
             (None, _) if control => {}
             (None, KeyCode::Char(c @ ('g' | 'z'))) => self.prefix = Some(c),
             (None, KeyCode::Char('j') | KeyCode::Down) => self.move_by(1),
             (None, KeyCode::Char('k') | KeyCode::Up) => self.move_by(-1),
             (None, KeyCode::Char('J' | '}')) => self.move_feed(true),
             (None, KeyCode::Char('K' | '{')) => self.move_feed(false),
-            (None, KeyCode::Char('G')) => self.move_to(usize::MAX),
+            (None, KeyCode::Char('G')) => self.jump_to(usize::MAX),
             (None, KeyCode::Char('<')) => self.move_level(true)?,
             (None, KeyCode::Char('>')) => self.move_level(false)?,
             (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
@@ -3722,6 +3779,33 @@ mod tests {
         // And gy with no link under the cursor is the page's own address.
         keys(&mut app, "gy");
         assert_eq!(app.take_copied().as_deref(), Some(items[1].1.as_str()));
+    }
+
+    #[test]
+    fn the_outline_goes_back_to_where_it_jumped_from() {
+        let mut app = app();
+        keys(&mut app, "jj");
+        let (second, last) = (app.cursor, app.rows.len() - 1);
+        keys(&mut app, "G");
+        assert_eq!(app.cursor, last);
+        keys(&mut app, "gg");
+        assert_eq!(app.cursor, 0);
+        ctrl(&mut app, 'o');
+        assert_eq!(app.cursor, last);
+        ctrl(&mut app, 'o');
+        assert_eq!(app.cursor, second);
+        ctrl(&mut app, 'o');
+        assert_eq!(
+            (app.cursor, app.status.as_str()),
+            (second, "nowhere further back")
+        );
+        ctrl(&mut app, 'i');
+        ctrl(&mut app, 'i');
+        assert_eq!(app.cursor, 0);
+        // A line's number is a jump too, and j isn't.
+        keys(&mut app, "4Gj");
+        ctrl(&mut app, 'o');
+        assert_eq!(app.cursor, 0);
     }
 
     #[test]
