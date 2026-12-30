@@ -61,6 +61,10 @@ const HELP: &[(&str, &str)] = &[
         "look through Hacker News, another source, or any site: nothing is subscribed",
     ),
     (
+        ":browse",
+        "in a page a link led to: what else its blog has, before :add subscribes",
+    ),
+    (
         "C-o C-i",
         "back to where the cursor was before gg, G or a line's number; forward",
     ),
@@ -211,6 +215,8 @@ pub struct App {
     results: Option<Results>,
     /// A source's links being looked through, under whatever is being read from it.
     browsing: Option<Browsing>,
+    /// The lists the one being looked through was reached from, to come back to.
+    browsed: Vec<Browsing>,
     /// What the outline's cursor was on before each jump, to go back through, and what it
     /// went back from, to go forward through.
     been: Vec<Under>,
@@ -431,6 +437,7 @@ impl App {
             finding: None,
             results: None,
             browsing: None,
+            browsed: Vec::new(),
             been: Vec::new(),
             ahead: Vec::new(),
             links: None,
@@ -912,6 +919,12 @@ impl App {
                         self.results = None;
                         let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
                         self.status.clear();
+                        // A list reached from another has that one to come back to. The same
+                        // one fetched again takes its own place.
+                        let from = self.browsing.take();
+                        if let Some(from) = from.filter(|from| from.input != input) {
+                            self.browsed.push(from);
+                        }
                         self.browsing = Some(Browsing {
                             title,
                             input,
@@ -1549,6 +1562,21 @@ impl App {
     /// Fetches a source to look through: one by its name, the only one there is when nothing
     /// is said, or any site or feed by its address.
     fn browse_source(&mut self, what: &str) {
+        // With nothing said while reading: the site of the link under the cursor, or of the
+        // page a link led to, to see what else it has before subscribing.
+        let here = self
+            .reader
+            .as_ref()
+            .and_then(|reader| match reader.target() {
+                Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
+                _ if !reader.is_post() => reader.post.head.url.clone(),
+                _ => None,
+            });
+        if let (true, Some(address)) = (what.trim().is_empty(), here) {
+            self.status = format!("looking for a feed at {address}");
+            self.jobs.browse(None, address);
+            return;
+        }
         let sources = match self.feeds_file.as_ref().map(FeedsFile::sources) {
             Some(Ok(sources)) => sources,
             Some(Err(error)) => {
@@ -1629,7 +1657,7 @@ impl App {
             (
                 None,
                 KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
-            ) => self.browsing = None,
+            ) => self.browsing = self.browsed.pop(),
             _ => {}
         }
     }
@@ -2217,9 +2245,15 @@ impl App {
                         _ if !reader.is_post() => reader.post.head.url.clone(),
                         _ => None,
                     });
+                // Or in a source's list, the blog its link is on.
+                let listed = self.browsing.as_ref().filter(|_| self.reader.is_none());
+                let listed = listed
+                    .and_then(|list| list.items.get(list.cursor))
+                    .and_then(|item| item.url.clone());
                 let address = Some(argument.to_string())
                     .filter(|a| !a.is_empty())
-                    .or(here);
+                    .or(here)
+                    .or(listed);
                 match address {
                     Some(address) => {
                         self.status = format!("looking for a feed at {address}");
@@ -4071,6 +4105,25 @@ mod tests {
             app.take_copied().as_deref(),
             Some("https://www.blog2.example/post")
         );
+        // The blog a link is on, looked through from its page: q comes back to the source.
+        let blog = Fetched {
+            title: Some("Blog Two".into()),
+            posts: vec![post("b2", "An older post", 9, "")],
+            ..Default::default()
+        };
+        let done = Done::Browsed {
+            title: None,
+            input: "https://www.blog2.example/post".into(),
+            result: Ok(("https://www.blog2.example/feed".into(), blog)),
+        };
+        app.jobs.done_sender().send(done).unwrap();
+        while app.browsed.is_empty() {
+            app.tick().unwrap();
+        }
+        assert_eq!(app.browsing.as_ref().unwrap().title, "Blog Two");
+        keys(&mut app, "q");
+        assert_eq!(app.browsing.as_ref().unwrap().title, "Hacker News");
+        assert_eq!(app.browsing.as_ref().unwrap().cursor, 1);
         keys(&mut app, "q");
         assert!(app.browsing.is_none());
         assert_eq!(app.feeds.len(), blogs, "the outline is as it was");
