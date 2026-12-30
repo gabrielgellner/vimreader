@@ -9,8 +9,8 @@ Ghostty.
 > issues and pull requests carry no per-item AI byline; this note stands for all of them.
 
 Home is an outline: every subscription, the one that published last on top, with its latest posts
-folded under it. There are no unread counts and no flat list of everything. A post that has been
-read dims and stays where it is.
+folded under it. There are no unread counts and no flat list of everything, and a post that has
+been read looks the same as one that hasn't: nothing in the outline is left over to be dealt with.
 
 `S` on a post puts it on the *Shelf*, a line at the top of the outline that folds like a blog, to
 read later. A post left part-way down is there without being asked, and a post read to its end
