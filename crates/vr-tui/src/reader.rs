@@ -694,6 +694,47 @@ impl Reader {
     }
 
     /// Where a link goes.
+    /// Every link of the page in the order they come, each with the words it's on, where
+    /// those are laid out: a link inside a shut box or a note has its address alone.
+    pub fn links(&self) -> Vec<(String, String)> {
+        let mut words = vec![String::new(); self.doc.links.len()];
+        for mark in &self.marks {
+            let Target::Link(link) = mark.target else {
+                continue;
+            };
+            let (Some(line), Some(text)) = (self.lines.get(mark.line), words.get_mut(link)) else {
+                continue;
+            };
+            let line: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            let piece: String = line
+                .chars()
+                .skip(mark.columns.start)
+                .take(mark.columns.len())
+                .collect();
+            // A link that goes over a line's end is in pieces.
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(piece.trim());
+        }
+        words
+            .into_iter()
+            .zip(self.doc.links.iter().cloned())
+            .collect()
+    }
+
+    /// The first link on the cursor's line or after it.
+    pub fn link_from_cursor(&self) -> Option<usize> {
+        self.marks.iter().find_map(|mark| match mark.target {
+            Target::Link(link) if mark.line >= self.cursor.0 => Some(link),
+            _ => None,
+        })
+    }
+
     pub fn link(&self, link: usize) -> Option<&str> {
         self.doc.links.get(link).map(String::as_str)
     }

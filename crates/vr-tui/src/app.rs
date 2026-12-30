@@ -77,6 +77,14 @@ const HELP: &[(&str, &str)] = &[
         "read the link under the cursor here, or open the line's footnote",
     ),
     (
+        "gl",
+        "the page's links as a list: Enter reads one here, o opens it, y copies it, a subscribes",
+    ),
+    (
+        "gy",
+        "copy the address of the link under the cursor, or of the page",
+    ),
+    (
         "gx",
         "open the link or picture under the cursor in the browser",
     ),
@@ -190,6 +198,10 @@ pub struct App {
     jump: Option<Jump>,
     /// What `:search` found in every post, as a list over the outline.
     results: Option<Results>,
+    /// The list of the page's links, when it's open over the page.
+    links: Option<Links>,
+    /// What was last copied, until the terminal has been handed it.
+    copied: Option<String>,
     /// A search of the post with `/`, while it's being typed.
     finding: Option<Finding>,
     help: bool,
@@ -401,6 +413,8 @@ impl App {
             jump: None,
             finding: None,
             results: None,
+            links: None,
+            copied: None,
             help: false,
             lookup: None,
             asking: None,
@@ -933,6 +947,19 @@ impl App {
     }
 
     /// The commands for the terminal's graphics since the last call, to write before drawing.
+    /// What's been copied since this was last asked, for the terminal's clipboard.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.copied.take()
+    }
+
+    fn copy(&mut self, address: Option<String>) {
+        self.status = match &address {
+            Some(address) => format!("copied {address}"),
+            None => "no address to copy".to_string(),
+        };
+        self.copied = address.or(self.copied.take());
+    }
+
     pub fn take_graphics(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.graphics)
     }
@@ -1290,6 +1317,10 @@ impl App {
         );
         if let (Some(line), true) = (count, to_line) {
             match (&mut self.reader, &mut self.results) {
+                _ if self.links.is_some() => {
+                    let links = self.links.as_mut().expect("checked");
+                    links.move_to(line.saturating_sub(1));
+                }
                 (Some(reader), _) => reader.put(line.saturating_sub(1), 0),
                 (None, Some(results)) => results.move_to(line.saturating_sub(1)),
                 (None, None) => self.move_to(line.saturating_sub(1)),
@@ -1304,6 +1335,7 @@ impl App {
             match code {
                 KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
                 KeyCode::Char('?') => self.help = true,
+                _ if self.links.is_some() => self.key_in_links(code, control, prefix),
                 _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
                 _ if self.results.is_some() => self.key_in_results(code, control, prefix)?,
                 _ => self.key_in_outline(code, control, prefix)?,
@@ -1416,6 +1448,76 @@ impl App {
     }
 
     /// A key in the list of what a search of every post found.
+    /// Keys in the list of a page's links.
+    #[allow(
+        clippy::match_same_arms,
+        reason = "a prefix's stray second key is dropped before the plain keys are tried"
+    )]
+    fn key_in_links(&mut self, code: KeyCode, control: bool, prefix: Option<char>) {
+        let Some(links) = &mut self.links else {
+            return;
+        };
+        let half = (links.height / 2).max(1) as isize;
+        let address = links
+            .items
+            .get(links.cursor)
+            .map(|(_, address)| address.clone());
+        match (prefix, code) {
+            (Some('g'), KeyCode::Char('g')) => links.move_to(0),
+            (Some('g'), KeyCode::Char('x')) => self.browse(address),
+            (Some('g'), KeyCode::Char('y')) => self.copy(address),
+            (Some(_), _) => {}
+            (None, KeyCode::Char('d')) if control => links.move_by(half),
+            (None, KeyCode::Char('u')) if control => links.move_by(-half),
+            (None, KeyCode::Char('f')) if control => links.move_by(half * 2),
+            (None, KeyCode::Char('b')) if control => links.move_by(-half * 2),
+            (None, _) if control => {}
+            (None, KeyCode::Char('g')) => self.prefix = Some('g'),
+            (None, KeyCode::Char('j') | KeyCode::Down) => links.move_by(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => links.move_by(-1),
+            (None, KeyCode::Char('G')) => links.move_to(usize::MAX),
+            (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
+                // Read here, with the list shut: C-o comes back to the page it was on.
+                self.links = None;
+                if let Some(address) = address {
+                    self.open_page(address);
+                }
+            }
+            (None, KeyCode::Char('o')) => self.browse(address),
+            (None, KeyCode::Char('y')) => self.copy(address),
+            (None, KeyCode::Char('a')) => {
+                if let Some(address) = address {
+                    self.status = format!("looking for a feed at {address}");
+                    self.jobs.find(address);
+                }
+            }
+            (
+                None,
+                KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
+            ) => self.links = None,
+            _ => {}
+        }
+    }
+
+    /// Opens the list of the page's links, on the link the cursor is on or the next after it.
+    fn list_links(&mut self) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let items = reader.links();
+        if items.is_empty() {
+            self.status = "no links on this page".to_string();
+            return;
+        }
+        let from = reader.link_from_cursor();
+        self.links = Some(Links {
+            cursor: from.unwrap_or(items.len() - 1),
+            items,
+            top: 0,
+            height: 1,
+        });
+    }
+
     #[allow(
         clippy::match_same_arms,
         reason = "a prefix's stray second key is dropped before the plain keys are tried"
@@ -1687,6 +1789,16 @@ impl App {
         match (prefix, code) {
             (Some('g'), KeyCode::Char('g')) => reader.go_top(),
             (Some('g'), KeyCode::Char('x')) => self.browse_target(),
+            (Some('g'), KeyCode::Char('l')) => self.list_links(),
+            (Some('g'), KeyCode::Char('y')) => {
+                // The link under the cursor, or with none there the page itself.
+                let address = match reader.target() {
+                    Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
+                    Some(Target::Picture(source)) => Some(source.clone()),
+                    _ => reader.post.head.url.clone(),
+                };
+                self.copy(address);
+            }
             (Some('z'), KeyCode::Char('a' | 'o' | 'c')) => {
                 if !reader.toggle_details() {
                     self.status = "nothing on this line opens".to_string();
@@ -1963,7 +2075,9 @@ impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         frame.render_widget(Block::new().style(theme::base()), frame.area());
         let [body, bottom] = Self::split(frame.area());
-        if self.reader.is_some() {
+        if let Some(links) = &mut self.links {
+            links.draw(frame, body);
+        } else if self.reader.is_some() {
             self.draw_reader(frame, body);
         } else if let Some(results) = &mut self.results {
             results.draw(frame, body, self.now);
@@ -2197,6 +2311,63 @@ fn repeats(code: KeyCode, control: bool) -> bool {
                 | KeyCode::PageUp
                 | KeyCode::PageDown
         ),
+    }
+}
+
+/// The links of the page being read, as a list to go through: the words each is on and where
+/// it goes.
+struct Links {
+    items: Vec<(String, String)>,
+    cursor: usize,
+    top: usize,
+    /// How many links the window showed when last drawn.
+    height: usize,
+}
+
+impl Links {
+    fn move_to(&mut self, link: usize) {
+        self.cursor = link.min(self.items.len().saturating_sub(1));
+    }
+
+    fn move_by(&mut self, by: isize) {
+        self.move_to(self.cursor.saturating_add_signed(by));
+    }
+
+    /// Draws each link as two lines, its words and under them its address, with the one the
+    /// cursor is on in the middle of the window when there's more than fits.
+    fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.height = (area.height as usize / 2).max(1);
+        self.top = self.top.min(self.cursor);
+        self.top = self.top.max((self.cursor + 1).saturating_sub(self.height));
+        let width = area.width.saturating_sub(2).min(OUTLINE_WIDTH) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        let shown = self.items.iter().enumerate().skip(self.top);
+        for (index, (words, address)) in shown.take(self.height) {
+            let words = match words.is_empty() {
+                true => "(no words)",
+                false => words.as_str(),
+            };
+            let mut head = Line::from(format!("{:width$}", fit(words, width)));
+            let mut under = Line::styled(
+                format!(
+                    "  {:1$}",
+                    fit(address, width.saturating_sub(2)),
+                    width.saturating_sub(2)
+                ),
+                Style::new().fg(theme::LINK),
+            );
+            if index == self.cursor {
+                head = head.patch_style(theme::cursor());
+                under = under.patch_style(Style::new().bg(theme::SURFACE0));
+            }
+            lines.extend([head, under]);
+        }
+        let area = Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 
@@ -3520,6 +3691,37 @@ mod tests {
         keys(&mut app, "JjSS");
         assert_eq!(app.status, "off the shelf");
         assert!(app.feeds.iter().all(|view| view.feed.id != SHELF));
+    }
+
+    #[test]
+    fn the_links_of_a_page_as_a_list() {
+        let mut app = reading_links();
+        keys(&mut app, "gl");
+        let (items, at) = {
+            let links = app.links.as_ref().expect("the list is open");
+            (links.items.clone(), links.cursor)
+        };
+        assert!(items.len() >= 2, "{items:?}");
+        assert_eq!(at, 0, "on the first link from the cursor");
+        let shown = screen(&mut app);
+        assert_eq!(shown[0].trim(), items[0].0);
+        assert_eq!(shown[1].trim(), items[0].1);
+        // Down one and copied: the terminal is handed the address once.
+        keys(&mut app, "jy");
+        assert_eq!(app.status, format!("copied {}", items[1].1));
+        assert_eq!(app.take_copied().as_deref(), Some(items[1].1.as_str()));
+        assert_eq!(app.take_copied(), None);
+        // Enter reads it here, with the list shut and the post to go back to.
+        keys(&mut app, "\n");
+        assert!(app.links.is_none());
+        assert_eq!(
+            app.reader.as_ref().unwrap().post.head.url.as_deref(),
+            Some(items[1].1.as_str())
+        );
+        assert_eq!(app.back.len(), 1);
+        // And gy with no link under the cursor is the page's own address.
+        keys(&mut app, "gy");
+        assert_eq!(app.take_copied().as_deref(), Some(items[1].1.as_str()));
     }
 
     #[test]

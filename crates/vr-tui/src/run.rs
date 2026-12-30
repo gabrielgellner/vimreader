@@ -1,5 +1,7 @@
 //! The terminal: checking it's one the program runs in, then reading keys and drawing until quit.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -68,6 +70,12 @@ pub fn run(store: Store, feeds_file: FeedsFile, cache: PathBuf) -> Result<(), Ru
                 // A picture has to be with the terminal before the placeholders that show it.
                 let size = terminal.size()?;
                 app.prepare(Rect::new(0, 0, size.width, size.height));
+                // What was copied goes to the terminal, which has the clipboard.
+                if let Some(copied) = app.take_copied() {
+                    let mut out = std::io::stdout().lock();
+                    write!(out, "\x1b]52;c;{}\x07", STANDARD.encode(copied))?;
+                    out.flush()?;
+                }
                 let graphics = app.take_graphics();
                 if !graphics.is_empty() {
                     let mut out = std::io::stdout().lock();
