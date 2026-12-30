@@ -10,7 +10,7 @@ use std::path::Path;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
@@ -23,6 +23,7 @@ use vr_core::subs::{Entry, FeedsFile};
 
 use crate::graphics;
 use crate::jobs::{Done, Jobs};
+use crate::jump::Jump;
 use crate::layout::{Target, fit, wrap};
 use crate::reader::{Reader, Shown};
 use crate::theme;
@@ -68,6 +69,11 @@ const HELP: &[(&str, &str)] = &[
         "gx",
         "open the link or picture under the cursor in the browser",
     ),
+    (
+        "3j 2w 5G",
+        "a count before a key does it that many times, or goes to the line",
+    ),
+    ("s", "jump: type what you see, then the letter beside it"),
     ("K", "what the word under the cursor means"),
     ("C-o C-i", "back from a link, and forward again"),
     ("] [", "the next, the previous post from the same blog"),
@@ -142,6 +148,10 @@ pub struct App {
     new_posts: usize,
     /// `g` or `z`, waiting for its second key.
     prefix: Option<char>,
+    /// The count typed before a key: `3` in `3j`.
+    count: Option<usize>,
+    /// The jump to text in sight that `s` started, while it's being typed.
+    jump: Option<Jump>,
     help: bool,
     /// A word's entry in the dictionary, in a window over the text, and the word last asked of
     /// Wiktionary, whose answer is shown if it's still wanted when it comes.
@@ -331,6 +341,8 @@ impl App {
             asked: 0,
             new_posts: 0,
             prefix: None,
+            count: None,
+            jump: None,
             help: false,
             lookup: None,
             asking: None,
@@ -961,14 +973,87 @@ impl App {
         }
         self.status.clear();
         self.asking = None;
+        if self.jump.is_some() {
+            self.key_in_jump(code);
+            return Ok(());
+        }
+        // A count: digits before a key, where 0 is one only after another.
+        if let KeyCode::Char(digit) = code
+            && let Some(value) = digit.to_digit(10)
+            && !control
+            && self.prefix.is_none()
+            && (value > 0 || self.count.is_some())
+        {
+            let count = self.count.unwrap_or(0) * 10 + value as usize;
+            self.count = Some(count.min(99_999));
+            return Ok(());
+        }
+        let count = self.count.take();
+        if count.is_some() && code == KeyCode::Esc {
+            return Ok(());
+        }
         let prefix = self.prefix.take();
-        match code {
-            KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
-            KeyCode::Char('?') => self.help = true,
-            _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
-            _ => self.key_in_outline(code, control, prefix)?,
+        // With a count, G and gg go to that line.
+        let to_line = matches!(
+            (prefix, code),
+            (None, KeyCode::Char('G')) | (Some('g'), KeyCode::Char('g'))
+        );
+        if let (Some(line), true) = (count, to_line) {
+            match &mut self.reader {
+                Some(reader) => reader.put(line.saturating_sub(1), 0),
+                None => self.move_to(line.saturating_sub(1)),
+            }
+            return Ok(());
+        }
+        let times = match prefix {
+            None if repeats(code, control) => count.unwrap_or(1),
+            _ => 1,
+        };
+        for _ in 0..times {
+            match code {
+                KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+                KeyCode::Char('?') => self.help = true,
+                _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
+                _ => self.key_in_outline(code, control, prefix)?,
+            }
+        }
+        if self.prefix.is_some() {
+            // The count is for the key the prefix is waiting on.
+            self.count = count;
         }
         Ok(())
+    }
+
+    /// A key while a jump is being typed: a letter beside a match goes to it, Enter to the
+    /// nearest, and anything else is more of what's looked for.
+    fn key_in_jump(&mut self, code: KeyCode) {
+        let (Some(jump), Some(reader)) = (&mut self.jump, &mut self.reader) else {
+            self.jump = None;
+            return;
+        };
+        let to = match code {
+            KeyCode::Enter => jump.found.first().map(|&(found, _)| found),
+            KeyCode::Backspace if !jump.pattern.is_empty() => {
+                jump.pattern.pop();
+                jump.set(reader.find(&jump.pattern), reader.cursor);
+                return;
+            }
+            KeyCode::Char(c) if jump.labelled(c).is_some() => jump.labelled(c),
+            KeyCode::Char(c) => {
+                jump.pattern.push(c);
+                jump.set(reader.find(&jump.pattern), reader.cursor);
+                if jump.found.is_empty() {
+                    self.status = format!("nothing in sight has “{}”", jump.pattern);
+                    self.jump = None;
+                }
+                return;
+            }
+            _ => None,
+        };
+        if let Some(found) = to {
+            reader.put(found.line, found.start);
+        }
+        self.jump = None;
     }
 
     #[allow(
@@ -1093,6 +1178,7 @@ impl App {
             (None, KeyCode::Char(' ') | KeyCode::PageDown) => reader.page(page - 1),
             (None, KeyCode::PageUp) => reader.page(1 - page),
             (None, KeyCode::Char('G')) => reader.go_bottom(),
+            (None, KeyCode::Char('s')) => self.jump = Some(Jump::default()),
             (None, KeyCode::Char('K')) => match reader.word() {
                 Some(word) => match dict::system(&word) {
                     Some(parts) => self.lookup = Some(Lookup::new(word, parts)),
@@ -1384,8 +1470,11 @@ impl App {
         };
         let Some(reader) = &self.reader else { return };
         frame.render_widget(Paragraph::new(reader.visible()), column);
+        if let Some(jump) = &self.jump {
+            draw_jump(frame, column, reader.top, jump);
+        }
         // A window over the text hides the cursor with it.
-        let covered = self.help || self.lookup.is_some();
+        let covered = self.help || self.lookup.is_some() || self.jump.is_some();
         if let Some((across, down)) = reader.cursor_in_window().filter(|_| !covered) {
             let across = across.min(column.width.saturating_sub(1));
             frame.set_cursor_position(Position::new(column.x + across, column.y + down));
@@ -1396,6 +1485,10 @@ impl App {
         let (left, cursor) = match &self.mode {
             Mode::Command(line) => (format!(":{line}"), true),
             Mode::Search => (format!("/{}", self.filter), true),
+            Mode::Normal if self.jump.is_some() => {
+                let pattern = self.jump.as_ref().map_or("", |jump| &jump.pattern);
+                (format!("s {pattern}"), true)
+            }
             Mode::Normal if !self.status.is_empty() => (self.status.clone(), false),
             Mode::Normal => match &self.reader {
                 // Where the link under the cursor goes, as a browser shows it.
@@ -1414,6 +1507,8 @@ impl App {
             },
         };
         let right = match &self.reader {
+            // The count typed so far, as Vim shows it.
+            _ if self.count.is_some() => self.count.unwrap_or(0).to_string(),
             _ if self.pending > 0 => {
                 format!("fetching {}/{}", self.asked - self.pending, self.asked)
             }
@@ -1431,6 +1526,62 @@ impl App {
         if cursor {
             let x = area.x + 1 + (left.width() as u16).min(room as u16);
             frame.set_cursor_position(Position::new(x, area.y));
+        }
+    }
+}
+
+/// Whether a key is done as many times as the count before it.
+fn repeats(code: KeyCode, control: bool) -> bool {
+    match code {
+        KeyCode::Char(c) if control => "dufbeyoi".contains(c),
+        KeyCode::Char(c) => "hjklwbeWBEJK{} ".contains(c),
+        other => matches!(
+            other,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        ),
+    }
+}
+
+/// Draws a jump over the text: everything dimmed, what matches bright, and beside each match
+/// the letter that goes to it, over the character after.
+fn draw_jump(frame: &mut Frame, column: Rect, top: usize, jump: &Jump) {
+    let buffer = frame.buffer_mut();
+    for position in column.positions() {
+        let cell = &mut buffer[position];
+        // A picture's characters carry its number as their colour, and keep it.
+        if !cell.symbol().starts_with('\u{10EEEE}') {
+            cell.set_style(theme::read());
+        }
+    }
+    let label = Style::new()
+        .fg(theme::BASE)
+        .bg(theme::GREEN)
+        .add_modifier(Modifier::BOLD);
+    for (found, letter) in &jump.found {
+        let Some(row) = found
+            .line
+            .checked_sub(top)
+            .filter(|row| *row < column.height as usize)
+        else {
+            continue;
+        };
+        let y = column.y + row as u16;
+        for across in found.start..found.after.min(column.width as usize) {
+            buffer[(column.x + across as u16, y)].set_style(Style::new().fg(theme::LAVENDER));
+        }
+        if let Some(letter) = letter
+            && found.after < column.width as usize
+        {
+            buffer[(column.x + found.after as u16, y)]
+                .set_char(*letter)
+                .set_style(label);
         }
     }
 }
@@ -2072,6 +2223,60 @@ mod tests {
             app.lookup.is_none() && app.reader.is_some(),
             "q puts it away, and no more"
         );
+    }
+
+    #[test]
+    fn a_count_repeats_a_key_or_names_a_line() {
+        let mut app = reading_links();
+        let at = |app: &App| app.reader.as_ref().unwrap().cursor;
+        keys(&mut app, "3j");
+        assert_eq!(at(&app), (3, 0));
+        keys(&mut app, "2w");
+        assert_eq!(at(&app), (3, 8));
+        keys(&mut app, "1");
+        assert!(screen(&mut app).pop().unwrap().trim_end().ends_with(" 1"));
+        keys(&mut app, "0l");
+        assert_eq!(at(&app), (3, 18), "ten to the right; 0 was a digit");
+        keys(&mut app, "0");
+        assert_eq!(at(&app), (3, 0), "and alone it's the line's start");
+        keys(&mut app, "2G");
+        assert_eq!(at(&app), (1, 0));
+        keys(&mut app, "6gg");
+        assert_eq!(at(&app), (5, 0));
+        keys(&mut app, "9");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.reader.is_some(), "Esc drops the count and nothing else");
+        keys(&mut app, "k");
+        assert_eq!(at(&app), (4, 0));
+
+        keys(&mut app, "q5k");
+        assert_eq!(app.cursor, 0, "in the outline too");
+    }
+
+    #[test]
+    fn s_jumps_to_what_is_typed_by_the_letter_beside_it() {
+        let mut app = reading_links();
+        let at = |app: &App| app.reader.as_ref().unwrap().cursor;
+        keys(&mut app, "sth");
+        // "the first", "another", "then", and "Nothing" on the last line, the nearest first.
+        let jump = app.jump.as_ref().unwrap();
+        let found: Vec<(usize, usize)> =
+            jump.found.iter().map(|(m, _)| (m.line, m.start)).collect();
+        assert_eq!(found, [(3, 4), (3, 25), (3, 31), (6, 2)]);
+        let letter = jump.found[2].1.unwrap();
+        let shown = screen(&mut app);
+        assert!(shown.last().unwrap().starts_with(" s th"), "{shown:?}");
+        assert!(shown[3].contains(&format!("th{letter}n")), "{shown:?}");
+        keys(&mut app, &letter.to_string());
+        assert!(app.jump.is_none());
+        assert_eq!(at(&app), (3, 31));
+
+        keys(&mut app, "sno\n");
+        assert_eq!(at(&app), (3, 23), "Enter is the nearest: another");
+        keys(&mut app, "sz");
+        assert!(app.jump.is_none());
+        assert_eq!(app.status, "nothing in sight has “z”");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use vr_core::doc::{self, Block, Doc, Inline};
 use vr_core::store::{Post, PostHead};
 
 use crate::graphics::{self, Picture};
+use crate::jump::{self, Match};
 use crate::layout::{Mark, Pictures, Placed, Target, lay_out, wrap};
 use crate::theme;
 
@@ -360,7 +361,7 @@ impl Reader {
         self.top = self.top.max(lowest.saturating_sub(self.height.max(1)));
     }
 
-    fn put(&mut self, line: usize, column: usize) {
+    pub fn put(&mut self, line: usize, column: usize) {
         self.cursor = (line.min(self.lines.len().saturating_sub(1)), column);
         self.cursor.1 = self.nearest_column(self.cursor.0, column);
         self.want = self.cursor.1;
@@ -510,6 +511,13 @@ impl Reader {
         };
         let end = if forward { usize::MAX } else { 0 };
         self.put(line.unwrap_or(end), 0);
+    }
+
+    /// Where a pattern is in the lines in the window.
+    pub fn find(&self, pattern: &str) -> Vec<Match> {
+        (self.top..(self.top + self.height).min(self.lines.len()))
+            .flat_map(|line| jump::find(line, &self.characters(line), pattern))
+            .collect()
     }
 
     // --- Links and pictures ---
