@@ -391,6 +391,7 @@ impl App {
         };
         (app.number, app.relative) = (on("number")?, on("relativenumber")?);
         app.reload()?;
+        app.restore()?;
         Ok(app)
     }
 
@@ -953,7 +954,64 @@ impl App {
 
     /// Saves what quitting would lose.
     pub fn leave(&mut self) -> Result<()> {
-        self.close_reader()
+        // The post being read, or the one a link was followed from, to open again at start.
+        let reading = self
+            .back
+            .first()
+            .or(self.reader.as_ref())
+            .filter(|reader| reader.is_post())
+            .map_or(String::new(), |reader| reader.post.head.id.to_string());
+        self.close_reader()?;
+        self.store.set_setting("reading", &reading)?;
+        // The folds that aren't as they start, and what the cursor is on.
+        let folds: Vec<String> = self
+            .folds
+            .iter()
+            .filter_map(|(id, fold)| match fold {
+                Fold::Closed => Some(format!("{id}:closed")),
+                Fold::All => Some(format!("{id}:all")),
+                Fold::Recent => None,
+            })
+            .collect();
+        self.store.set_setting("folds", &folds.join(","))?;
+        let under = match self.under() {
+            Some(Under::Feed(id)) => format!("feed:{id}"),
+            Some(Under::Post(id)) => format!("post:{id}"),
+            None => String::new(),
+        };
+        self.store.set_setting("under", &under)
+    }
+
+    /// Puts the outline as it was when the program was last left: its folds, the cursor, and
+    /// the post that was being read, at its line.
+    fn restore(&mut self) -> Result<()> {
+        let kept = |name| self.store.setting(name).map(Option::unwrap_or_default);
+        let (folds, under, reading) = (kept("folds")?, kept("under")?, kept("reading")?);
+        for fold in folds.split(',') {
+            let Some((id, fold)) = fold.split_once(':') else {
+                continue;
+            };
+            let fold = match fold {
+                "closed" => Fold::Closed,
+                "all" => Fold::All,
+                _ => continue,
+            };
+            if let Ok(id) = id.parse() {
+                self.folds.insert(id, fold);
+            }
+        }
+        let under = under.split_once(':').and_then(|(kind, id)| {
+            let id = id.parse().ok()?;
+            Some(match kind {
+                "feed" => Under::Feed(id),
+                _ => Under::Post(id),
+            })
+        });
+        self.rebuild(under);
+        if let Ok(id) = reading.parse() {
+            self.open_post(id)?;
+        }
+        Ok(())
     }
 
     // --- Keys ---
@@ -2822,6 +2880,60 @@ mod tests {
         assert!(app.reader.as_ref().unwrap().search.is_none());
         keys(&mut app, "/zebra\n");
         assert_eq!(at(&app), (3, 25));
+    }
+
+    #[test]
+    fn the_program_starts_as_it_was_left() {
+        let mut store = Store::in_memory().unwrap();
+        for (name, posts) in [("one", 5), ("two", 2)] {
+            let html: String = (1..=30).map(|n| format!("<p>Paragraph {n}</p>")).collect();
+            let fetched = Fetched {
+                title: Some(name.into()),
+                posts: (1..=posts)
+                    .map(|n| post(&format!("{name}{n}"), &format!("{name} {n}"), n, &html))
+                    .collect(),
+                ..Default::default()
+            };
+            subscribe(
+                &mut store,
+                &format!("https://{name}.example/feed"),
+                &fetched,
+                None,
+            )
+            .unwrap();
+        }
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        // All of the first blog's posts shown, the second's fold closed, the cursor on the
+        // first's fifth post.
+        keys(&mut app, "zOGzcggjjjjj");
+        let before = screen(&mut app);
+        let cursor = app.cursor;
+        app.leave().unwrap();
+        let mut app = App::new(app.store, Jobs::new()).unwrap();
+        assert_eq!(screen(&mut app), before);
+        assert_eq!(app.cursor, cursor);
+
+        // Left in the middle of a post, it opens in that post at that line.
+        keys(&mut app, "l12j");
+        screen(&mut app);
+        let (title, line) = {
+            let reader = app.reader.as_ref().unwrap();
+            (reader.post.head.title.clone(), reader.cursor.0)
+        };
+        app.leave().unwrap();
+        let mut app = App::new(app.store, Jobs::new()).unwrap();
+        screen(&mut app);
+        let reader = app.reader.as_ref().unwrap();
+        assert_eq!(
+            (reader.post.head.title.clone(), reader.cursor.0),
+            (title, line)
+        );
+        // And left from the outline, in the outline.
+        keys(&mut app, "q");
+        app.leave().unwrap();
+        let app = App::new(app.store, Jobs::new()).unwrap();
+        assert!(app.reader.is_none());
+        assert_eq!(app.cursor, cursor);
     }
 
     #[test]
