@@ -45,7 +45,8 @@ level = "pinned"             # or "quiet"; < and > in the outline write this
 
 Whatever it lists that isn't subscribed to yet is subscribed to at start, on `:sync`, and by
 `vimreader refresh`, so a deleted database fills itself again. `:add`, `:import` and `:unsubscribe`
-edit the file, keeping its comments. Taking a line out of the file by hand doesn't unsubscribe.
+edit the file, keeping its comments, and so do `vimreader add` and `vimreader remove` (which takes
+an address or part of a title). Taking a line out of the file by hand doesn't unsubscribe.
 
 ## Reading
 
