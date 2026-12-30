@@ -1,8 +1,8 @@
 //! The program's state, what each key does to it, and how it's drawn.
 //!
 //! Home is an outline: every subscription, the one that published last on top, with its latest
-//! posts folded under it. There are no unread counts. A post that has been read dims and stays
-//! where it is. Opening a post puts the reader over the outline.
+//! posts folded under it. There are no unread counts, and a post that has been read looks as
+//! one that hasn't. Opening a post puts the reader over the outline.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -592,8 +592,8 @@ impl App {
         Ok(())
     }
 
-    /// Puts a post on the shelf to read later, or takes it off. It's dimmed under its blog
-    /// either way, so it isn't met there as if new.
+    /// Puts a post on the shelf to read later, or takes it off. Put there, it counts as read
+    /// under its blog, so a pinned blog doesn't keep it in sight as one still to be read.
     fn toggle_shelved(&mut self, id: i64) -> Result<()> {
         let on = self.store.shelf()?.iter().any(|head| head.id == id);
         self.store.set_shelved(id, Some(!on), self.now)?;
@@ -2448,14 +2448,11 @@ impl App {
                 let head = &self.feeds[feed].posts[post];
                 let when = age(self.now, head.published);
                 let room = width.saturating_sub(4 + when.width() + 1);
-                let style = if head.read {
-                    theme::read()
-                } else {
-                    Style::new()
-                };
+                // Read or not, a post looks the same: a list with some of its lines brighter
+                // than the rest is an inbox, with what's left in it to be dealt with.
                 Line::from(vec![
                     Span::raw("    "),
-                    Span::styled(fit(&head.title, room), style),
+                    Span::raw(fit(&head.title, room)),
                     Span::styled(format!(" {when}"), theme::faint()),
                 ])
             }
@@ -3187,7 +3184,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_dims_the_post_and_remembers_the_place() {
+    fn reading_marks_the_post_and_remembers_the_place() {
         let mut app = app();
         keys(&mut app, "jl");
         let first = screen(&mut app);
