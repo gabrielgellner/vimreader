@@ -33,6 +33,8 @@ pub struct Feed {
     /// doesn't, they are if the feed looks to carry summaries.
     pub full_text: Option<bool>,
     pub level: Level,
+    /// When its trial began, for one that's on trial.
+    pub trial: Option<i64>,
 }
 
 /// A post without its text, for lists.
@@ -212,6 +214,7 @@ impl Store {
             ("posts", "full_tried"),
             ("posts", "indexed"),
             ("feeds", "level"),
+            ("feeds", "trial"),
             ("posts", "shelved"),
         ] {
             let there = conn
@@ -257,7 +260,7 @@ impl Store {
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut statement = self.conn.prepare(
             "SELECT id, url, site_url, title, etag, last_modified, last_error, source, full_text,
-                    level
+                    level, trial
              FROM feeds",
         )?;
         let feeds = statement
@@ -277,6 +280,9 @@ impl Store {
                     level: row
                         .get::<_, Option<String>>(9)?
                         .map_or(Level::Normal, |name| Level::named(&name)),
+                    trial: row
+                        .get::<_, Option<String>>(10)?
+                        .and_then(|began| began.parse().ok()),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -455,6 +461,24 @@ impl Store {
             params![feed_id, level.name()],
         )?;
         Ok(())
+    }
+
+    /// Puts a feed on trial from a time, or ends its trial with none.
+    pub fn set_trial(&self, feed_id: i64, began: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET trial = ?2 WHERE id = ?1",
+            params![feed_id, began.map(|began| began.to_string())],
+        )?;
+        Ok(())
+    }
+
+    /// Whether any of a feed's posts was opened after a time.
+    pub fn read_since(&self, feed_id: i64, since: i64) -> Result<bool> {
+        let read = self
+            .conn
+            .prepare("SELECT 1 FROM posts WHERE feed_id = ?1 AND read_at > ?2")?
+            .exists(params![feed_id, since])?;
+        Ok(read)
     }
 
     /// What `feeds.toml` says of reading a feed's posts from their pages, or that it says

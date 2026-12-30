@@ -223,6 +223,7 @@ mod tests {
             last_error: None,
             full_text: None,
             level: Level::Normal,
+            trial: None,
         }
     }
 

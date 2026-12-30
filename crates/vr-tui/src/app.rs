@@ -34,6 +34,10 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 /// How many posts an open subscription shows before it's opened all the way.
 const RECENT: usize = 3;
+/// A day, in seconds.
+const DAY: i64 = 86_400;
+/// How long a trial runs: three weeks.
+const TRIAL: i64 = 21 * DAY;
 /// A list of personal blogs to choose from: those that have done well on Hacker News.
 const BLOGS: &str =
     "https://raw.githubusercontent.com/outcoldman/hackernews-personal-blogs/master/list.opml";
@@ -160,6 +164,14 @@ const HELP: &[(&str, &str)] = &[
         ":add <address>",
         "subscribe to a site or a feed, or with no address to the link",
     ),
+    (
+        ":try <address>",
+        "subscribe for three weeks: it stays if its posts are opened, and goes if not; t in a list",
+    ),
+    (
+        ":keep",
+        "end the trial of the blog under the cursor: it stays",
+    ),
     (":import <file>", "subscribe to an OPML file's feeds"),
     (
         ":sync",
@@ -272,6 +284,8 @@ pub struct App {
     /// `feeds.toml`, when the program keeps one, and the entries of it being looked up, by address.
     feeds_file: Option<FeedsFile>,
     syncing: HashMap<String, Entry>,
+    /// The addresses being looked up to try and not to subscribe to for good.
+    trying: HashSet<String>,
     /// The entries of this sync that no feed was found for.
     not_found: Vec<String>,
     /// The posts whose pages are being fetched, and those whose pages gave no article.
@@ -310,6 +324,10 @@ pub fn subscribe(
     if let Some(entry) = entry {
         store.set_full_text(id, entry.full_text)?;
         store.set_level(id, entry.level)?;
+        // A trial the file lists and the database doesn't know begins now.
+        if entry.trial {
+            store.set_trial(id, Some(vr_core::now()))?;
+        }
     }
     let new = store.save_fetch(id, fetched, vr_core::now())?;
     Ok((id, title, new))
@@ -502,6 +520,7 @@ impl App {
             asking: None,
             feeds_file: None,
             syncing: HashMap::new(),
+            trying: HashSet::new(),
             not_found: Vec::new(),
             fetching: Default::default(),
             no_article: Default::default(),
@@ -533,6 +552,7 @@ impl App {
 
     /// Looks up, in the background, every feed `feeds.toml` lists that isn't subscribed to.
     pub fn sync(&mut self) -> Result<()> {
+        self.end_trials()?;
         let Some(file) = &self.feeds_file else {
             return Ok(());
         };
@@ -554,6 +574,62 @@ impl App {
             Err(error) => self.status = error.to_string(),
         }
         Ok(())
+    }
+
+    /// Ends the trials that have run their time. A blog whose posts were opened along the way
+    /// stays, as any subscription. One whose posts weren't goes, without a word: it can be
+    /// found again where it was found.
+    fn end_trials(&mut self) -> Result<()> {
+        let mut ended = false;
+        for feed in self.store.feeds()? {
+            let Some(began) = feed.trial.filter(|began| self.now - began >= TRIAL) else {
+                continue;
+            };
+            ended = true;
+            let listed = [Some(feed.url.as_str()), feed.source.as_deref()];
+            let listed: Vec<&str> = listed.into_iter().flatten().collect();
+            // The day it began doesn't count: that's the look that led to the trial.
+            let file = self.feeds_file.as_ref();
+            let written = if self.store.read_since(feed.id, began + DAY)? {
+                self.store.set_trial(feed.id, None)?;
+                file.map(|file| file.set_trial(&listed, false).map(|_| ()))
+            } else {
+                self.store.remove_feed(feed.id)?;
+                file.map(|file| file.remove(&listed).map(|_| ()))
+            };
+            if let Some(Err(error)) = written {
+                self.status = error.to_string();
+            }
+        }
+        if ended {
+            self.reload()?;
+        }
+        Ok(())
+    }
+
+    /// Looks for a feed at an address, to subscribe to it on trial.
+    fn try_out(&mut self, address: String) {
+        self.status = format!("looking for a feed at {address}");
+        self.trying.insert(address.clone());
+        self.jobs.find(address);
+    }
+
+    /// What `:add` and `:try` mean with no address: the link under the cursor or the page a
+    /// link led to, or in a source's list, the blog its link is on.
+    fn address_here(&self) -> Option<String> {
+        let here = self
+            .reader
+            .as_ref()
+            .and_then(|reader| match reader.target() {
+                Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
+                _ if !reader.is_post() => reader.post.head.url.clone(),
+                _ => None,
+            });
+        let listed = self.browsing.as_ref().filter(|_| self.reader.is_none());
+        let listed = listed
+            .and_then(|list| list.items.get(list.cursor))
+            .and_then(|item| item.url.clone());
+        here.or(listed)
     }
 
     /// Sets the time ages are counted from, for the tests.
@@ -641,6 +717,7 @@ impl App {
                 last_error: None,
                 full_text: None,
                 level: Level::Normal,
+                trial: None,
             };
             self.feeds.insert(0, FeedView { feed, posts });
         }
@@ -1056,17 +1133,30 @@ impl App {
                 },
                 Done::Found { input, result } => {
                     let entry = self.syncing.remove(&input);
+                    let trial = self.trying.remove(&input);
                     match result {
                         Ok((url, fetched)) => {
                             let (id, title, _) =
                                 subscribe(&mut self.store, &url, &fetched, entry.as_ref())?;
                             self.status = format!("subscribed to {title}");
+                            // Only a blog that's new is put on trial: one subscribed to
+                            // already stays as it is.
+                            let new = self.feeds.iter().all(|view| view.feed.id != id);
+                            if trial && new {
+                                self.store.set_trial(id, Some(self.now))?;
+                                self.status = format!("trying {title} for three weeks");
+                            }
                             // One of several from the file leaves the cursor where it is. One
                             // asked for here goes into the file, and the cursor goes to it.
                             if entry.is_none() {
-                                if let Some(Err(error)) =
-                                    self.feeds_file.as_ref().map(|file| file.add(&url, None))
-                                {
+                                let written = self.feeds_file.as_ref().map(|file| {
+                                    let added = file.add(&url, None)?;
+                                    match trial && new && added {
+                                        true => file.set_trial(&[url.as_str()], true),
+                                        false => Ok(added),
+                                    }
+                                });
+                                if let Some(Err(error)) = written {
                                     self.status = error.to_string();
                                 }
                                 self.filter.clear();
@@ -2008,6 +2098,11 @@ impl App {
                     self.jobs.find(address);
                 }
             }
+            (None, KeyCode::Char('t')) => {
+                if let Some(address) = address {
+                    self.try_out(address);
+                }
+            }
             (None, KeyCode::Char('r')) if browsing.input == QUEUE => self.browse_queue(),
             (None, KeyCode::Char('r')) => {
                 let (title, input) = (browsing.title.clone(), browsing.input.clone());
@@ -2240,6 +2335,11 @@ impl App {
                 if let Some(host) = host {
                     self.status = format!("looking for a feed at {host}");
                     self.jobs.find(host);
+                }
+            }
+            (None, KeyCode::Char('t')) => {
+                if let Some(host) = host {
+                    self.try_out(host);
                 }
             }
             (None, KeyCode::Char('d')) => {
@@ -2717,33 +2817,35 @@ impl App {
             "queue" => self.browse_queue(),
             "elsewhere" => self.open_elsewhere()?,
             "blogs" => self.find_blog()?,
-            "add" => {
-                // With no address: the link under the cursor, or the page a link led to.
-                let here = self
-                    .reader
-                    .as_ref()
-                    .and_then(|reader| match reader.target() {
-                        Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
-                        _ if !reader.is_post() => reader.post.head.url.clone(),
-                        _ => None,
-                    });
-                // Or in a source's list, the blog its link is on.
-                let listed = self.browsing.as_ref().filter(|_| self.reader.is_none());
-                let listed = listed
-                    .and_then(|list| list.items.get(list.cursor))
-                    .and_then(|item| item.url.clone());
+            "add" | "try" => {
                 let address = Some(argument.to_string())
                     .filter(|a| !a.is_empty())
-                    .or(here)
-                    .or(listed);
-                match address {
-                    Some(address) => {
+                    .or_else(|| self.address_here());
+                match (address, name) {
+                    (Some(address), "try") => self.try_out(address),
+                    (Some(address), _) => {
                         self.status = format!("looking for a feed at {address}");
                         self.jobs.find(address);
                     }
-                    None => self.status = "add what? :add <address>".to_string(),
+                    (None, name) => self.status = format!("{name} what? :{name} <address>"),
                 }
             }
+            "keep" => match self.feed_under().map(|feed| self.feeds[feed].feed.clone()) {
+                Some(feed) if feed.trial.is_some() => {
+                    self.store.set_trial(feed.id, None)?;
+                    let listed = [Some(feed.url.as_str()), feed.source.as_deref()];
+                    let listed: Vec<&str> = listed.into_iter().flatten().collect();
+                    let file = self.feeds_file.as_ref();
+                    if let Some(Err(error)) = file.map(|file| file.set_trial(&listed, false)) {
+                        self.status = error.to_string();
+                    } else {
+                        self.status = format!("keeping {}", feed.title);
+                    }
+                    self.reload()?;
+                }
+                Some(_) => self.status = "it isn't on trial".to_string(),
+                None => self.status = "no subscription under the cursor".to_string(),
+            },
             "import" => {
                 let home = std::env::var("HOME").unwrap_or_default();
                 let file = argument
@@ -2903,7 +3005,12 @@ impl App {
                     (None, Some(post)) => (age(self.now, post.published), theme::faint()),
                     (None, None) => ("—".to_string(), theme::faint()),
                 };
-                let room = width.saturating_sub(2 + when.width() + 1);
+                // One on trial says so, and how long it has.
+                let trial = view.feed.trial.map_or(String::new(), |began| {
+                    let left = ((began + TRIAL - self.now).max(0) + DAY - 1) / DAY;
+                    format!("  on trial, {left}d left")
+                });
+                let room = width.saturating_sub(2 + when.width() + 1 + trial.width());
                 // A pinned blog's mark is in the accent, and a quiet blog's name is faint.
                 let (mark_style, title_style) = match view.feed.level {
                     Level::Pinned => (Style::new().fg(theme::ACCENT), theme::feed()),
@@ -2913,6 +3020,7 @@ impl App {
                 Line::from(vec![
                     Span::styled(mark, mark_style),
                     Span::styled(fit(&view.feed.title, room), title_style),
+                    Span::styled(trial, theme::faint()),
                     Span::styled(format!(" {when}"), when_style),
                 ])
             }
@@ -3717,7 +3825,6 @@ mod tests {
 
     use super::*;
 
-    const DAY: i64 = 86_400;
     const NOW: i64 = 1_700_000_000;
 
     fn post(guid: &str, title: &str, days_ago: i64, html: &str) -> NewPost {
@@ -3753,6 +3860,7 @@ mod tests {
             title: None,
             full_text: None,
             level: Level::Normal,
+            trial: false,
         };
         subscribe(
             &mut store,
@@ -3954,6 +4062,7 @@ mod tests {
                 title: None,
                 full_text: None,
                 level: Level::Normal,
+                trial: false,
             }]
         );
     }
@@ -4933,6 +5042,80 @@ mod tests {
         );
         list.checked("near.example", None);
         assert!(list.sites.is_empty());
+    }
+
+    #[test]
+    fn a_trial_ends_with_the_blog_kept_or_gone() {
+        let folder = std::env::temp_dir().join(format!("vimreader-trial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = FeedsFile::new(folder.join("feeds.toml"));
+        let mut app = app().with_feeds_file(file.clone());
+        // Two blogs are tried, found from the addresses asked for.
+        for name in ["liked", "ignored"] {
+            keys(&mut app, &format!(":try {name}.example\n"));
+            let fetched = Fetched {
+                title: Some(name.into()),
+                posts: vec![post(
+                    &format!("{name}1"),
+                    &format!("{name} writes"),
+                    0,
+                    "<p>x</p>",
+                )],
+                ..Default::default()
+            };
+            let done = Done::Found {
+                input: format!("{name}.example"),
+                result: Ok((format!("https://{name}.example/feed"), fetched)),
+            };
+            app.jobs.done_sender().send(done).unwrap();
+            while app.feeds.iter().all(|view| view.feed.title != name) {
+                app.tick().unwrap();
+            }
+            assert_eq!(app.status, format!("trying {name} for three weeks"));
+        }
+        let titles = |app: &App| -> Vec<String> {
+            app.feeds
+                .iter()
+                .map(|view| view.feed.title.clone())
+                .collect()
+        };
+        let on_trial = |file: &FeedsFile| -> Vec<bool> {
+            file.read()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.trial)
+                .collect()
+        };
+        assert_eq!(on_trial(&file), [true, true]);
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains("on trial, 21d left"), "{shown}");
+        // A post of one is opened a week in. The other's are left alone.
+        let liked = app
+            .feeds
+            .iter()
+            .find(|view| view.feed.title == "liked")
+            .unwrap();
+        let (feed, post) = (liked.feed.id, liked.posts[0].id);
+        app.store.set_read(post, true).unwrap();
+        assert!(app.store.read_since(feed, NOW).unwrap());
+        // Before the three weeks are up nothing changes.
+        app.set_now(NOW + 20 * DAY);
+        app.sync().unwrap();
+        assert!(titles(&app).contains(&"ignored".to_string()));
+        // After them the one that was read stays, as any subscription, and the other is gone.
+        app.set_now(vr_core::now() + 22 * DAY);
+        app.sync().unwrap();
+        assert!(titles(&app).contains(&"liked".to_string()));
+        assert!(!titles(&app).contains(&"ignored".to_string()));
+        assert_eq!(on_trial(&file), [false]);
+        let kept = app
+            .feeds
+            .iter()
+            .find(|view| view.feed.title == "liked")
+            .unwrap();
+        assert_eq!(kept.feed.trial, None);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
