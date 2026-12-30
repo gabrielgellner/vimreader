@@ -208,7 +208,13 @@ impl Reader {
             note: None,
         };
         let title = wrap(&[plain(&self.post.head.title)], width, theme::heading());
-        let about = wrap(&[plain(&self.about)], width, theme::faint());
+        // How long it is to read, at a little under four words a second.
+        let minutes = self.doc.words().div_ceil(230);
+        let about = match minutes {
+            0 => self.about.clone(),
+            minutes => format!("{} · {minutes} min", self.about),
+        };
+        let about = wrap(&[plain(&about)], width, theme::faint());
         let mut lines: Vec<Line<'static>> =
             title.into_iter().chain(about).map(Line::from).collect();
         lines.push(Line::raw(""));

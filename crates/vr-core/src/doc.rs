@@ -203,6 +203,54 @@ fn looks_like_a_mark(link: NodeRef<Node>) -> bool {
     sign || named(link) || link.parent().is_some_and(named)
 }
 
+/// Whether a post's text breaks off where the feed cut it: at an ellipsis, or at the words a
+/// site puts where the rest is a click away.
+pub fn breaks_off(html: &str) -> bool {
+    let text = plain_text(html).to_lowercase();
+    let end = text.trim_end_matches(|c: char| c.is_whitespace() || "→»>.:".contains(c));
+    let dots = text.trim_end().ends_with(['…', ']']) && {
+        let end = text.trim_end().trim_end_matches(']').trim_end();
+        end.ends_with('…') || end.ends_with("...")
+    };
+    let words = [
+        "read more",
+        "continue reading",
+        "keep reading",
+        "read the rest",
+        "read the full post",
+        "read the whole thing",
+    ];
+    dots || text.trim_end().ends_with("...") || words.iter().any(|words| end.ends_with(words))
+}
+
+impl Doc {
+    /// How many words the text has, its notes among them.
+    pub fn words(&self) -> usize {
+        fn count(blocks: &[Block]) -> usize {
+            let of = |inlines: &[Inline]| -> usize {
+                let text: String = inlines.iter().map(|inline| &inline.text[..]).collect();
+                text.split_whitespace().count()
+            };
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::Paragraph(inlines) | Block::Heading { inlines, .. } => of(inlines),
+                    Block::Quote(inner) => count(inner),
+                    Block::List { items, .. } => items.iter().map(|item| count(item)).sum(),
+                    Block::Code(code) => code.split_whitespace().count(),
+                    Block::Table(rows) => rows
+                        .iter()
+                        .flatten()
+                        .map(|cell| cell.split_whitespace().count())
+                        .sum(),
+                    Block::Image { .. } | Block::Rule => 0,
+                })
+                .sum()
+        }
+        count(&self.blocks) + self.notes.iter().map(|note| count(note)).sum::<usize>()
+    }
+}
+
 /// The text alone, on one line.
 pub fn plain_text(html: &str) -> String {
     let tree = Html::parse_fragment(html);
@@ -732,6 +780,25 @@ mod tests {
         );
         assert!(doc.notes.is_empty());
         assert_eq!(doc.blocks.len(), 3);
+    }
+
+    #[test]
+    fn a_post_that_breaks_off_is_known_and_words_are_counted() {
+        for cut in [
+            "<p>It began […]</p>",
+            "<p>It began...</p>",
+            "<p>It began… <a href='/x'>Read more »</a></p>",
+            "<p>It began</p><p><a href='/x'>Continue reading →</a></p>",
+        ] {
+            assert!(breaks_off(cut), "{cut}");
+        }
+        assert!(!breaks_off("<p>It began, and it ended.</p>"));
+        assert!(!breaks_off("<p>See the list [of things]</p>"));
+        let doc = parse(
+            "<p>One two <b>three</b></p><ul><li>four five</li></ul>",
+            None,
+        );
+        assert_eq!(doc.words(), 5);
     }
 
     #[test]

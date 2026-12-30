@@ -7,6 +7,10 @@
 //! [[feed]]
 //! url = "https://simonwillison.net/atom/everything/"
 //! title = "Simon Willison"     # shown in place of the feed's own title
+//!
+//! [[feed]]
+//! url = "theangrygm.com"
+//! full_text = true             # read its posts from their own pages; false for never
 //! ```
 //!
 //! The program subscribes to whatever the file lists that the database doesn't have, so a fresh
@@ -22,6 +26,9 @@ pub struct Entry {
     /// The address as written: a site or a feed.
     pub url: String,
     pub title: Option<String>,
+    /// Whether to read its posts from their own pages, when the file says: `true` for a feed
+    /// of summaries the program takes for whole posts, `false` for the other mistake.
+    pub full_text: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +114,7 @@ impl FeedsFile {
                 Ok(Entry {
                     url: url.to_string(),
                     title: text("title").map(str::to_string),
+                    full_text: table.get("full_text").and_then(Item::as_bool),
                 })
             })
             .collect()
@@ -210,6 +218,23 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_choice_of_full_text() {
+        let file = file(
+            "full-text",
+            Some(
+                "[[feed]]\nurl = \"a.example\"\nfull_text = true\n\n[[feed]]\nurl = \"b.example\"\nfull_text = false\n\n[[feed]]\nurl = \"c.example\"\n",
+            ),
+        );
+        let choices: Vec<Option<bool>> = file
+            .read()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.full_text)
+            .collect();
+        assert_eq!(choices, [Some(true), Some(false), None]);
+    }
+
+    #[test]
     fn reads_what_is_listed() {
         let file = file(
             "reads",
@@ -222,11 +247,13 @@ mod tests {
             [
                 Entry {
                     url: "dynomight.net".into(),
-                    title: None
+                    title: None,
+                    full_text: None,
                 },
                 Entry {
                     url: "https://a.example/feed".into(),
-                    title: Some("A".into())
+                    title: Some("A".into()),
+                    full_text: None,
                 },
             ]
         );

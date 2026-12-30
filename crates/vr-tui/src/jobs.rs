@@ -167,6 +167,20 @@ impl Jobs {
         });
     }
 
+    /// Fetches the articles of several posts of one site, one after another, so the site is
+    /// asked for one page at a time.
+    pub fn articles(&self, posts: Vec<(i64, String)>) {
+        let (client, sender) = (self.client.clone(), self.sender.clone());
+        thread::spawn(move || {
+            for (post_id, url) in posts {
+                let result = client.article(&url).map_err(|e| e.to_string());
+                if sender.send(Done::Article { post_id, result }).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     pub fn article(&self, post_id: i64, url: String) {
         let (client, sender) = (self.client.clone(), self.sender.clone());
         thread::spawn(move || {
