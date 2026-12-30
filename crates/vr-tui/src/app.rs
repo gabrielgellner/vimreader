@@ -1061,15 +1061,15 @@ impl App {
             .map_or(String::new(), |reader| reader.post.head.id.to_string());
         self.close_reader()?;
         self.store.set_setting("reading", &reading)?;
-        // The folds that aren't as they start, and what the cursor is on.
+        // Every fold that's been set, and what the cursor is on. One set to how blogs usually
+        // start is kept too, as a quiet blog that's been opened isn't as it starts.
         let folds: Vec<String> = self
             .folds
             .iter()
-            .filter_map(|(id, fold)| match fold {
-                Fold::Closed => Some(format!("{id}:closed")),
-                Fold::All => Some(format!("{id}:all")),
-                // Said too, as a quiet blog that's been opened isn't as it starts.
-                Fold::Recent => Some(format!("{id}:recent")),
+            .map(|(id, fold)| match fold {
+                Fold::Closed => format!("{id}:closed"),
+                Fold::All => format!("{id}:all"),
+                Fold::Recent => format!("{id}:recent"),
             })
             .collect();
         self.store.set_setting("folds", &folds.join(","))?;
