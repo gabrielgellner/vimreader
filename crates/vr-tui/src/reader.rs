@@ -56,6 +56,8 @@ pub(crate) struct Reader {
     pub width: usize,
     pub top: usize,
     pub height: usize,
+    /// The text last searched for with `/`, whose places are lit.
+    pub search: Option<String>,
     /// The cursor's line and column, and the column it would be in were the line long enough.
     pub cursor: (usize, usize),
     want: usize,
@@ -109,6 +111,7 @@ impl Reader {
             width: 0,
             top: 0,
             height: 0,
+            search: None,
             cursor: (0, 0),
             want: 0,
             pictures: HashMap::new(),
@@ -563,6 +566,38 @@ impl Reader {
         (self.top..(self.top + self.height).min(self.lines.len()))
             .flat_map(|line| jump::find(line, &self.characters(line), pattern))
             .collect()
+    }
+
+    /// Where a pattern is in the whole text, in reading order.
+    pub fn find_all(&self, pattern: &str) -> Vec<Match> {
+        (0..self.lines.len())
+            .flat_map(|line| jump::find(line, &self.characters(line), pattern))
+            .collect()
+    }
+
+    /// Puts the cursor on the next place the text searched for is, after a place or before
+    /// it, going round at the text's end. `at` lets the place itself count. Says which match
+    /// it is of how many, or nothing when there are none.
+    pub fn go_found(
+        &mut self,
+        from: (usize, usize),
+        forward: bool,
+        at: bool,
+    ) -> Option<(usize, usize)> {
+        let all = self.find_all(self.search.as_deref()?);
+        let place = |found: &Match| (found.line, found.start);
+        let index = if forward {
+            all.iter()
+                .position(|found| place(found) > from || (at && place(found) == from))
+                .unwrap_or(0)
+        } else {
+            all.iter()
+                .rposition(|found| place(found) < from)
+                .unwrap_or(all.len().checked_sub(1)?)
+        };
+        let found = all.get(index)?;
+        self.put(found.line, found.start);
+        Some((index + 1, all.len()))
     }
 
     // --- Links and pictures ---

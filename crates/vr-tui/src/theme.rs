@@ -6,6 +6,9 @@ use ratatui::style::{Color, Modifier, Style};
 pub(crate) const MAUVE: Color = Color::Rgb(0xca, 0x9e, 0xe6);
 pub(crate) const RED: Color = Color::Rgb(0xe7, 0x82, 0x84);
 pub(crate) const GREEN: Color = Color::Rgb(0xa6, 0xd1, 0x89);
+pub(crate) const SKY: Color = Color::Rgb(0x99, 0xd1, 0xdb);
+/// What's found by a search: sky, three parts in ten over the base.
+pub(crate) const FOUND: Color = Color::Rgb(0x4f, 0x63, 0x73);
 pub(crate) const BLUE: Color = Color::Rgb(0x8c, 0xaa, 0xee);
 pub(crate) const LAVENDER: Color = Color::Rgb(0xba, 0xbb, 0xf1);
 pub(crate) const TEXT: Color = Color::Rgb(0xc6, 0xd0, 0xf5);
