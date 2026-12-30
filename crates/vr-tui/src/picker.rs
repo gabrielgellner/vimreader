@@ -50,8 +50,14 @@ impl<T> Picker<T> {
     }
 
     fn search(&mut self) {
-        let labels: Vec<&str> = self.items.iter().map(|item| &item.label[..]).collect();
-        self.shown = rank(&labels, &self.query);
+        // A search looks through the word beside a label too, after the label.
+        let texts = self
+            .items
+            .iter()
+            .map(|item| format!("{} {}", item.label, item.detail));
+        let texts: Vec<String> = texts.collect();
+        let texts: Vec<&str> = texts.iter().map(|text| &text[..]).collect();
+        self.shown = rank(&texts, &self.query);
         (self.cursor, self.top) = (0, 0);
     }
 
@@ -106,7 +112,15 @@ impl<T> Picker<T> {
             let used = 1 + item.label.width() + item.detail.width() + 1;
             if used < inside {
                 spans.push(Span::raw(" ".repeat(inside - used)));
-                spans.push(Span::styled(item.detail.clone(), theme::faint()));
+                // What matched in the word beside it is lit there, counted on from the label.
+                let from = item.label.chars().count() + 1;
+                for (place, character) in item.detail.chars().enumerate() {
+                    let style = match matched.contains(&((from + place) as u32)) {
+                        true => lit,
+                        false => theme::faint(),
+                    };
+                    spans.push(Span::styled(character.to_string(), style));
+                }
                 spans.push(Span::raw(" "));
             }
             let mut line = Line::from(spans);
@@ -120,9 +134,17 @@ impl<T> Picker<T> {
         }
         frame.render_widget(Clear, window);
         let style = Style::new().fg(theme::TEXT).bg(theme::MANTLE);
-        let block = Block::bordered()
-            .title(format!(" {} ", self.title))
-            .style(style);
+        // How many there are is said when there are more than fit.
+        let title = match self.items.len() > ROWS {
+            true => format!(
+                " {} · {} of {} ",
+                self.title,
+                self.shown.len(),
+                self.items.len()
+            ),
+            false => format!(" {} ", self.title),
+        };
+        let block = Block::bordered().title(title).style(style);
         frame.render_widget(Paragraph::new(lines).block(block), window);
     }
 }

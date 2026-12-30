@@ -65,11 +65,33 @@ impl Source {
         Self { name, title, url }
     }
 
-    /// The sources there are with nothing said: the two most looked through.
+    /// The sources there are with nothing said: two aggregators, and streams of posts from
+    /// people's own blogs.
     pub fn usual() -> Vec<Source> {
         vec![
             Source::new("hn", "Hacker News", "https://news.ycombinator.com/rss"),
+            Source::new(
+                "best",
+                "Hacker News: the best of late",
+                "https://hnrss.org/best",
+            ),
             Source::new("lobsters", "Lobsters", "https://lobste.rs/rss"),
+            Source::new(
+                "smallweb",
+                "Kagi Small Web",
+                "https://kagi.com/api/v1/smallweb/feed/",
+            ),
+            Source::new(
+                "bear",
+                "Bear Blog: trending",
+                "https://bearblog.dev/discover/feed/",
+            ),
+            Source::new("rpg", "RPG Planet", "https://campaignwiki.org/rpg/feed.xml"),
+            Source::new(
+                "blogroll",
+                "blogroll.org: newly listed",
+                "https://blogroll.org/feed",
+            ),
         ]
     }
 }
@@ -367,13 +389,14 @@ mod tests {
             .map(|source| (source.name.as_str(), source.title.as_str()))
             .collect();
         assert_eq!(
-            names,
+            names[..3],
             [
                 ("small web", "Small Web"),
                 ("hn", "Best of HN"),
-                ("lobsters", "Lobsters")
+                ("best", "Hacker News: the best of late")
             ]
         );
+        assert_eq!(names.len(), 8);
         assert_eq!(
             file.read().unwrap().len(),
             1,

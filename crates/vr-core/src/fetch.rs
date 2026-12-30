@@ -191,6 +191,13 @@ impl Client {
     }
 
     /// Fetches a picture, as the bytes of its file.
+    /// Fetches a file of text, as a list of blogs is.
+    pub fn text(&self, url: &str) -> Result<String, FetchError> {
+        let page = self.get(url, "*/*", None, None)?;
+        let page = page.ok_or_else(|| FetchError::Http("nothing came back".into()))?;
+        Ok(String::from_utf8_lossy(&page.bytes).into_owned())
+    }
+
     pub fn image(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         let page = self.get(url, "image/*", None, None)?;
         Ok(page
