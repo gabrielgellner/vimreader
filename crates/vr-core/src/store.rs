@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS posts (
     UNIQUE (feed_id, guid)
 );
 CREATE INDEX IF NOT EXISTS posts_by_feed ON posts (feed_id, published DESC);
+CREATE TABLE IF NOT EXISTS settings (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ";
 
 impl Store {
@@ -303,6 +307,24 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(longest.unwrap_or(0) as usize)
+    }
+
+    /// What `:set` was last given for an option, if it ever was.
+    pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT value FROM settings WHERE name = ?1")?;
+        let mut rows = statement.query_map([name], |row| row.get(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![name, value],
+        )?;
+        Ok(())
     }
 
     pub fn set_position(&self, post_id: i64, position: f64) -> Result<()> {
