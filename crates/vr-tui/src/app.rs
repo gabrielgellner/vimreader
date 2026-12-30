@@ -79,7 +79,8 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("0 ^ $  { }", "the line's start, first word, end; by block"),
     ("gg G  C-d C-u", "top, bottom; half a page down, up"),
-    ("Space C-f C-b", "a page down, down, up"),
+    ("Space Space  C-f C-b", "a page down, down, up"),
+    ("]] [[", "the next, the previous heading"),
     ("C-e C-y", "the window alone, a line down, up"),
     ("Tab S-Tab", "the next, the previous link or footnote"),
     (
@@ -114,7 +115,7 @@ const HELP: &[(&str, &str)] = &[
     ("za Enter", "open or shut the box on the cursor's line"),
     ("K", "what the word under the cursor means"),
     ("C-o C-i", "back from a link, and forward again"),
-    ("] [", "the next, the previous post from the same blog"),
+    ("]b [b", "the next, the previous post from the same blog"),
     (
         "f  o  m",
         "full text or the feed's; the post in the browser; not read",
@@ -1415,8 +1416,16 @@ impl App {
             }
             return Ok(());
         }
+        // A key that's pressed twice, or a bracket and its letter, repeats as one key does.
+        let pair = matches!(
+            (prefix, code),
+            (Some(' '), KeyCode::Char(' '))
+                | (Some(']'), KeyCode::Char(']' | 'b'))
+                | (Some('['), KeyCode::Char('[' | 'b'))
+        );
         let times = match prefix {
             None if repeats(code, control) => count.unwrap_or(1),
+            Some(_) if pair => count.unwrap_or(1),
             _ => 1,
         };
         for _ in 0..times {
@@ -1969,6 +1978,20 @@ impl App {
             (Some('g'), KeyCode::Char('g')) => reader.go_top(),
             (Some('g'), KeyCode::Char('x')) => self.browse_target(),
             (Some('g'), KeyCode::Char('l')) => self.list_links(),
+            // Space is the leader: twice is a page down, and other keys after it are to come.
+            (Some(' '), KeyCode::Char(' ')) => reader.page(page - 1),
+            (Some(']'), KeyCode::Char('b')) => self.open_neighbour(true)?,
+            (Some('['), KeyCode::Char('b')) => self.open_neighbour(false)?,
+            (Some(']'), KeyCode::Char(']')) => {
+                if !reader.heading(true) {
+                    self.status = "no heading further on".to_string();
+                }
+            }
+            (Some('['), KeyCode::Char('[')) => {
+                if !reader.heading(false) {
+                    self.status = "no heading further back".to_string();
+                }
+            }
             (Some('g'), KeyCode::Char('y')) => {
                 // The link under the cursor, or with none there the page itself.
                 let address = match reader.target() {
@@ -1996,7 +2019,7 @@ impl App {
             (None, KeyCode::Char('o')) if control => self.go_back()?,
             (None, KeyCode::Char('i')) if control => self.go_forward(),
             (None, _) if control => {}
-            (None, KeyCode::Char(c @ ('g' | 'z'))) => self.prefix = Some(c),
+            (None, KeyCode::Char(c @ ('g' | 'z' | ' ' | '[' | ']'))) => self.prefix = Some(c),
             (None, KeyCode::Char('j') | KeyCode::Down) => reader.move_lines(1),
             (None, KeyCode::Char('k') | KeyCode::Up) => reader.move_lines(-1),
             (None, KeyCode::Char('l') | KeyCode::Right) => reader.move_columns(1),
@@ -2009,7 +2032,7 @@ impl App {
             (None, KeyCode::Char('$') | KeyCode::End) => reader.line_end(),
             (None, KeyCode::Char('}')) => reader.paragraph(true),
             (None, KeyCode::Char('{')) => reader.paragraph(false),
-            (None, KeyCode::Char(' ') | KeyCode::PageDown) => reader.page(page - 1),
+            (None, KeyCode::PageDown) => reader.page(page - 1),
             (None, KeyCode::PageUp) => reader.page(1 - page),
             (None, KeyCode::Char('G')) => reader.go_bottom(),
             (None, KeyCode::Char('s')) => self.jump = Some(Jump::default()),
@@ -2078,8 +2101,6 @@ impl App {
                     }
                 }
             },
-            (None, KeyCode::Char(']')) => self.open_neighbour(true)?,
-            (None, KeyCode::Char('[')) => self.open_neighbour(false)?,
             (None, KeyCode::Char('f')) if !reader.is_post() => {}
             (None, KeyCode::Char('f')) => {
                 if reader.full {
@@ -3097,7 +3118,7 @@ mod tests {
         assert_eq!(first[0].trim(), "Quiet thoughts");
         assert!(first[1].contains("Quiet · "), "{first:?}");
         assert_eq!(first[3].trim(), "Paragraph 0");
-        keys(&mut app, " jq");
+        keys(&mut app, "  jq");
         assert!(app.reader.is_none());
         // Left part-way, it's on the shelf, which is now the outline's first line. The
         // cursor is still on it under its blog.
@@ -3131,9 +3152,9 @@ mod tests {
     #[test]
     fn the_next_post_in_the_blog() {
         let mut app = app();
-        keys(&mut app, "Jjl]");
+        keys(&mut app, "Jjl]b");
         assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Busy 2");
-        keys(&mut app, "[[");
+        keys(&mut app, "[b[b");
         assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Busy 1");
         assert_eq!(app.status, "the newest post");
         keys(&mut app, "q");
@@ -4053,6 +4074,46 @@ mod tests {
         keys(&mut app, "q");
         assert!(app.browsing.is_none());
         assert_eq!(app.feeds.len(), blogs, "the outline is as it was");
+    }
+
+    #[test]
+    fn brackets_go_between_headings_and_space_twice_pages() {
+        let mut store = Store::in_memory().unwrap();
+        let html = "<p>Start.</p><h2>One</h2><p>a</p><h2>Two</h2><p>b</p><h3>Three</h3><p>c</p>";
+        let fetched = Fetched {
+            title: Some("Headed".into()),
+            posts: vec![post("h1", "Headings", 1, html)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://headed.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        keys(&mut app, "jl");
+        screen(&mut app);
+        let on = |app: &mut App| {
+            let shown = screen(app);
+            let (_, down) = app.reader.as_ref().unwrap().cursor_in_window().unwrap();
+            shown[down as usize].trim().to_string()
+        };
+        keys(&mut app, "]]");
+        assert_eq!(on(&mut app), "One");
+        keys(&mut app, "2]]");
+        assert_eq!(on(&mut app), "Three");
+        keys(&mut app, "]]");
+        assert_eq!(
+            (on(&mut app).as_str(), app.status.as_str()),
+            ("Three", "no heading further on")
+        );
+        keys(&mut app, "[[");
+        assert_eq!(on(&mut app), "Two");
+        // One Space waits for what comes after it, and a key it has no use for is dropped.
+        let line = app.reader.as_ref().unwrap().cursor.0;
+        keys(&mut app, " ");
+        assert_eq!(app.prefix, Some(' '));
+        keys(&mut app, "x");
+        assert_eq!(
+            (app.prefix, app.reader.as_ref().unwrap().cursor.0),
+            (None, line)
+        );
     }
 
     #[test]

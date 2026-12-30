@@ -585,6 +585,25 @@ impl Reader {
         }
     }
 
+    /// To the next heading, or the one before, as `]]` and `[[` go in a Markdown file. False
+    /// when there's none that way.
+    pub fn heading(&mut self, forward: bool) -> bool {
+        let blocks = self.doc.blocks.iter().zip(&self.starts);
+        let mut headings = blocks.filter_map(|(block, start)| match block {
+            Block::Heading { .. } => Some(self.header + start),
+            _ => None,
+        });
+        let at = self.cursor.0;
+        let line = match forward {
+            true => headings.find(|&line| line > at),
+            false => headings.rfind(|&line| line < at),
+        };
+        if let Some(line) = line {
+            self.put(line, 0);
+        }
+        line.is_some()
+    }
+
     /// To the next line with nothing on it, or the one before: the gaps between blocks.
     pub fn paragraph(&mut self, forward: bool) {
         let blank = |line: &usize| self.words(*line).is_empty();
