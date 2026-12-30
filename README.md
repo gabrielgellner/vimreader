@@ -84,7 +84,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 `:browse lobsters` does the same for Lobsters. `Enter` reads a link's page here and `q` comes back
 to the list, `o` opens it in the browser, `y` copies its address, `a` subscribes to the blog it's
 on, and `r` fetches the list again. Nothing of a source is subscribed to, kept, or put in the
-outline. `:browse <address>` looks through any site's feed the same way, and a `[[source]]` in
+outline. In a page opened from the list, `:browse` with nothing after it lists what else that
+page's blog has, `q` comes back to the source, and `:add` subscribes. `:browse <address>` looks
+through any site's feed the same way, and a `[[source]]` in
 `feeds.toml`, with a `name` and a `url`, adds one of your own.
 
 `:search <words>` lists every post that has the words, in its title or its text, the best match
