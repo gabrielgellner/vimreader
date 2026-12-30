@@ -1,0 +1,560 @@
+//! One post, or a page a post linked to, laid out to read, with a cursor to move through it as
+//! through a buffer in Vim. The cursor is how a link is reached, and what a word to look up or
+//! a picture to open is under.
+
+use std::collections::HashMap;
+
+use ratatui::text::Line;
+use unicode_width::UnicodeWidthChar;
+use vr_core::doc::{self, Block, Doc, Inline};
+use vr_core::store::{Post, PostHead};
+
+use crate::graphics::{self, Picture};
+use crate::layout::{Mark, Pictures, Placed, Target, lay_out, wrap};
+use crate::theme;
+
+/// The lines kept between the cursor and the window's edge.
+const SCROLL_OFF: usize = 3;
+
+/// A picture of the text being read.
+pub(crate) struct Shown {
+    pub id: u32,
+    pub picture: Picture,
+    /// How many characters the terminal was told it covers, once it has been sent.
+    pub cells: Option<(usize, usize)>,
+}
+
+pub(crate) struct Reader {
+    /// The post. A page reached by a link is a post that no feed has, with an id below zero.
+    pub post: Post,
+    /// Whose it is, for the line at the bottom.
+    pub feed_title: String,
+    /// The line under the title: whose it is and when.
+    about: String,
+    pub doc: Doc,
+    /// Whether the article from the post's page is shown, and not the feed's text.
+    pub full: bool,
+    /// What to say in place of the text while there is none.
+    pub note: String,
+    lines: Vec<Line<'static>>,
+    /// How many of `lines` come before the post's own: its title and what's under it.
+    header: usize,
+    /// The line of the post each of its top-level blocks starts at, after the header.
+    starts: Vec<usize>,
+    /// Where the links and pictures are, in reading order.
+    marks: Vec<Mark>,
+    /// The width `lines` were laid out for. Zero before the first drawing.
+    pub width: usize,
+    pub top: usize,
+    pub height: usize,
+    /// The cursor's line and column, and the column it would be in were the line long enough.
+    pub cursor: (usize, usize),
+    want: usize,
+    /// The pictures that have arrived, by address.
+    pub pictures: HashMap<String, Shown>,
+    /// The height the pictures were sized for, and whether something has changed since `lines`
+    /// were laid out.
+    sized_for: usize,
+    pub stale: bool,
+}
+
+/// The addresses of every picture in these blocks, in order.
+fn picture_sources(blocks: &[Block], sources: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            Block::Image { src, .. } if !sources.contains(src) => sources.push(src.clone()),
+            Block::Quote(inner) => picture_sources(inner, sources),
+            Block::List { items, .. } => {
+                items.iter().for_each(|item| picture_sources(item, sources));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A place in the text that holds when it's laid out again: the number of the block, how many
+/// lines into it, and how many lines the block had, counting the blank one after it.
+type Place = (usize, usize, usize);
+
+impl Reader {
+    /// A post from a feed. `about` is the line under its title.
+    pub fn new(post: Post, feed_title: String, about: String) -> Self {
+        let full = post.full_html.is_some();
+        let html = post.full_html.as_deref().unwrap_or(&post.html);
+        let doc = doc::parse(html, post.head.url.as_deref());
+        Self {
+            post,
+            feed_title,
+            about,
+            doc,
+            full,
+            note: "The feed has no text for this post. o opens it in the browser.".to_string(),
+            lines: Vec::new(),
+            header: 0,
+            starts: Vec::new(),
+            marks: Vec::new(),
+            width: 0,
+            top: 0,
+            height: 0,
+            cursor: (0, 0),
+            want: 0,
+            pictures: HashMap::new(),
+            sized_for: 0,
+            stale: false,
+        }
+    }
+
+    /// A page a link led to, before it has been fetched. `id` is below zero, and its own.
+    pub fn linked(id: i64, url: String, site: String) -> Self {
+        let head = PostHead {
+            id,
+            feed_id: 0,
+            title: url.clone(),
+            url: Some(url.clone()),
+            published: 0,
+            read: true,
+        };
+        let post = Post {
+            head,
+            author: None,
+            html: String::new(),
+            full_html: None,
+            position: 0.0,
+        };
+        let mut page = Self::new(post, site, url);
+        page.note = "Fetching the page…".to_string();
+        page
+    }
+
+    /// Whether this is a post from a feed, and not a page a link led to.
+    pub fn is_post(&self) -> bool {
+        self.post.head.id > 0
+    }
+
+    /// The addresses of the pictures in the text being shown, in order.
+    pub fn picture_sources(&self) -> Vec<String> {
+        let mut sources = Vec::new();
+        picture_sources(&self.doc.blocks, &mut sources);
+        sources
+    }
+
+    /// Wraps the text for a width, and sizes its pictures for the window, if something has
+    /// changed since it last was, keeping the place: the one it was left at last time on the
+    /// first drawing, and the ones on screen after that. A picture not yet sent at its size is
+    /// written to `out`.
+    pub fn lay_out(&mut self, width: usize, cell: (u32, u32), out: &mut Vec<u8>) {
+        if self.width == width && self.sized_for == self.height && !self.stale {
+            return;
+        }
+        let first = self.width == 0;
+        let (top, cursor) = if first {
+            // The place it was left at last time, as so many millionths through its block.
+            let kept = self.post.position.max(0.0);
+            let place = (
+                kept.floor() as usize,
+                (kept.fract() * 1e6) as usize,
+                1_000_000,
+            );
+            (place, place)
+        } else {
+            (self.place_of(self.top), self.place_of(self.cursor.0))
+        };
+        // A picture is at most as wide as the text and two thirds of the window tall.
+        let most = (width, (self.height * 2 / 3).max(4));
+        let mut pictures = Pictures::new();
+        for (src, shown) in &mut self.pictures {
+            let (columns, rows) =
+                graphics::cells((shown.picture.width, shown.picture.height), cell, most);
+            if shown.cells != Some((columns, rows)) {
+                if shown.cells.is_some() {
+                    let _ = graphics::forget(out, shown.id);
+                }
+                let _ = graphics::transmit(out, shown.id, &shown.picture.png, (columns, rows));
+                shown.cells = Some((columns, rows));
+            }
+            let placed = Placed {
+                id: shown.id,
+                columns,
+                rows,
+            };
+            pictures.insert(src.clone(), placed);
+        }
+
+        let plain = |text: &str| Inline {
+            text: text.to_string(),
+            style: Default::default(),
+            link: None,
+        };
+        let title = wrap(&[plain(&self.post.head.title)], width, theme::heading());
+        let about = wrap(&[plain(&self.about)], width, theme::faint());
+        let mut lines: Vec<Line<'static>> =
+            title.into_iter().chain(about).map(Line::from).collect();
+        lines.push(Line::raw(""));
+        if self.doc.blocks.is_empty() {
+            lines.extend(
+                wrap(&[plain(&self.note)], width, theme::faint())
+                    .into_iter()
+                    .map(Line::from),
+            );
+        }
+        let laid = lay_out(&self.doc, width, &pictures);
+        self.header = lines.len();
+        self.starts = laid.starts;
+        self.marks = laid.marks;
+        for mark in &mut self.marks {
+            mark.line += self.header;
+        }
+        lines.extend(laid.lines);
+        self.lines = lines;
+        self.width = width;
+        self.sized_for = self.height;
+        self.stale = false;
+        self.cursor.0 = self.line_of(cursor);
+        self.top = if first {
+            // The line it was left on, a little down from the window's top.
+            self.cursor.0.saturating_sub(SCROLL_OFF)
+        } else {
+            self.line_of(top)
+        };
+        self.cursor.1 = self.nearest_column(self.cursor.0, self.want.max(self.cursor.1));
+        self.follow();
+    }
+
+    /// Shows the article from the post's page, or the feed's text, from its top.
+    pub fn show(&mut self, full: bool) {
+        let html = match &self.post.full_html {
+            Some(html) if full => html,
+            _ => &self.post.html,
+        };
+        self.doc = doc::parse(html, self.post.head.url.as_deref());
+        self.full = full && self.post.full_html.is_some();
+        // The place in one text says nothing of the place in the other.
+        self.post.position = 0.0;
+        self.width = 0;
+        self.top = 0;
+        self.cursor = (0, 0);
+        self.want = 0;
+        self.stale = true;
+    }
+
+    // --- Places ---
+
+    /// The lines of the block with this number: where it starts, after the header, and how
+    /// many it has.
+    fn block_lines(&self, block: usize) -> (usize, usize) {
+        let start = self.starts.get(block).copied().unwrap_or(0);
+        let end = self
+            .starts
+            .get(block + 1)
+            .copied()
+            .unwrap_or(self.lines.len().saturating_sub(self.header));
+        (start, end.saturating_sub(start).max(1))
+    }
+
+    fn place_of(&self, line: usize) -> Place {
+        let Some(line) = line.checked_sub(self.header) else {
+            return (0, 0, 1);
+        };
+        let block = self
+            .starts
+            .partition_point(|&start| start <= line)
+            .saturating_sub(1);
+        let (start, length) = self.block_lines(block);
+        (block, line.saturating_sub(start).min(length - 1), length)
+    }
+
+    /// The line a place is on now. In a block that has changed its length, by a picture
+    /// arriving or the window's width changing, the place is as far through as it was, and the
+    /// block's last line stays its last.
+    fn line_of(&self, (block, offset, length): Place) -> usize {
+        if self.starts.is_empty() || (block, offset) == (0, 0) {
+            return 0;
+        }
+        let block = block.min(self.starts.len() - 1);
+        let (start, now) = self.block_lines(block);
+        let into = if now == length {
+            offset
+        } else if offset + 1 == length {
+            now - 1
+        } else {
+            (offset as f64 / length as f64 * now as f64).round() as usize
+        };
+        self.header + start + into.min(now - 1)
+    }
+
+    fn last_top(&self) -> usize {
+        self.lines.len().saturating_sub(self.height.max(1))
+    }
+
+    /// The place to come back to: the number of the block the cursor is in, and in the
+    /// fraction how far through it. A post read to its end starts again from the top.
+    pub fn position(&self) -> f64 {
+        if self.lines.is_empty() || self.top >= self.last_top() {
+            return 0.0;
+        }
+        let (block, offset, length) = self.place_of(self.cursor.0);
+        block as f64 + (offset as f64 / length as f64).min(0.999)
+    }
+
+    /// How much of the text is above the window's bottom.
+    pub fn progress(&self) -> f64 {
+        if self.lines.is_empty() {
+            return 1.0;
+        }
+        ((self.top + self.height) as f64 / self.lines.len() as f64).min(1.0)
+    }
+
+    // --- What's drawn ---
+
+    /// The lines in the window.
+    pub fn visible(&self) -> Vec<Line<'static>> {
+        self.lines
+            .iter()
+            .skip(self.top)
+            .take(self.height)
+            .cloned()
+            .collect()
+    }
+
+    /// Where the cursor is in the window, across and down, when it's inside.
+    pub fn cursor_in_window(&self) -> Option<(u16, u16)> {
+        let row = self.cursor.0.checked_sub(self.top)?;
+        (row < self.height).then_some((self.cursor.1 as u16, row as u16))
+    }
+
+    // --- The cursor ---
+
+    /// A line's characters that take room, each with the column it starts at.
+    fn characters(&self, line: usize) -> Vec<(usize, char)> {
+        let mut column = 0;
+        let mut characters = Vec::new();
+        let spans = self.lines.get(line).map_or(&[][..], |line| &line.spans[..]);
+        for character in spans.iter().flat_map(|span| span.content.chars()) {
+            let wide = character.width().unwrap_or(0);
+            if wide > 0 {
+                characters.push((column, character));
+                column += wide;
+            }
+        }
+        characters
+    }
+
+    /// The column of the character at or before a column on a line, which is none past the
+    /// line's last.
+    fn nearest_column(&self, line: usize, column: usize) -> usize {
+        self.characters(line)
+            .iter()
+            .rev()
+            .map(|&(start, _)| start)
+            .find(|&start| start <= column)
+            .unwrap_or(0)
+    }
+
+    /// Brings the window to the cursor, a few lines kept clear of its edges where there's room.
+    fn follow(&mut self) {
+        let last = self.lines.len().saturating_sub(1);
+        self.cursor.0 = self.cursor.0.min(last);
+        let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
+        self.top = self.top.min(self.cursor.0.saturating_sub(off));
+        let lowest = (self.cursor.0 + off + 1).min(self.lines.len());
+        self.top = self.top.max(lowest.saturating_sub(self.height.max(1)));
+    }
+
+    fn put(&mut self, line: usize, column: usize) {
+        self.cursor = (line.min(self.lines.len().saturating_sub(1)), column);
+        self.cursor.1 = self.nearest_column(self.cursor.0, column);
+        self.want = self.cursor.1;
+        self.follow();
+    }
+
+    /// Down or up by lines, keeping to the column the cursor was last put in.
+    pub fn move_lines(&mut self, by: isize) {
+        let last = self.lines.len().saturating_sub(1);
+        self.cursor.0 = self.cursor.0.saturating_add_signed(by).min(last);
+        self.cursor.1 = self.nearest_column(self.cursor.0, self.want);
+        self.follow();
+    }
+
+    /// Right or left by characters, within the line.
+    pub fn move_columns(&mut self, by: isize) {
+        let characters = self.characters(self.cursor.0);
+        let at = characters
+            .iter()
+            .position(|&(start, _)| start == self.cursor.1)
+            .unwrap_or(0);
+        let to = at
+            .saturating_add_signed(by)
+            .min(characters.len().saturating_sub(1));
+        let column = characters.get(to).map_or(0, |&(start, _)| start);
+        self.put(self.cursor.0, column);
+    }
+
+    pub fn line_start(&mut self) {
+        self.put(self.cursor.0, 0);
+    }
+
+    pub fn line_end(&mut self) {
+        self.put(self.cursor.0, usize::MAX);
+        // Down and up from here keep to the ends of lines.
+        self.want = usize::MAX;
+    }
+
+    /// To the line's first character that isn't a space.
+    pub fn first_word(&mut self) {
+        let characters = self.characters(self.cursor.0);
+        let column = characters
+            .iter()
+            .find(|(_, character)| !character.is_whitespace())
+            .map_or(0, |&(start, _)| start);
+        self.put(self.cursor.0, column);
+    }
+
+    pub fn go_top(&mut self) {
+        self.put(0, 0);
+        self.top = 0;
+    }
+
+    pub fn go_bottom(&mut self) {
+        self.put(usize::MAX, 0);
+    }
+
+    /// The cursor and the window together, down or up by lines.
+    pub fn page(&mut self, by: isize) {
+        self.top = self.top.saturating_add_signed(by).min(self.last_top());
+        self.move_lines(by);
+    }
+
+    /// The window alone, down or up by lines. The cursor comes with it only to stay inside.
+    pub fn scroll(&mut self, by: isize) {
+        self.top = self.top.saturating_add_signed(by).min(self.last_top());
+        let bottom = (self.top + self.height.max(1) - 1).min(self.lines.len().saturating_sub(1));
+        let line = self.cursor.0.clamp(self.top, bottom);
+        if line != self.cursor.0 {
+            self.cursor.0 = line;
+            self.cursor.1 = self.nearest_column(line, self.want);
+        }
+    }
+
+    /// Where each word of a line starts and ends, as columns. A word is whatever stands
+    /// between spaces.
+    fn words(&self, line: usize) -> Vec<(usize, usize)> {
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        let mut inside = false;
+        for (column, character) in self.characters(line) {
+            if character.is_whitespace() {
+                inside = false;
+            } else if inside {
+                words.last_mut().expect("inside a word").1 = column;
+            } else {
+                words.push((column, column));
+                inside = true;
+            }
+        }
+        words
+    }
+
+    /// To the start of the next word, on this line or a later one.
+    pub fn word_forward(&mut self) {
+        let (line, column) = self.cursor;
+        let next = self
+            .words(line)
+            .into_iter()
+            .find(|&(start, _)| start > column);
+        let found = next.map(|(start, _)| (line, start)).or_else(|| {
+            (line + 1..self.lines.len())
+                .find_map(|line| self.words(line).first().map(|&(start, _)| (line, start)))
+        });
+        if let Some((line, column)) = found {
+            self.put(line, column);
+        }
+    }
+
+    /// To the start of this word, or of the one before, on this line or an earlier one.
+    pub fn word_back(&mut self) {
+        let (line, column) = self.cursor;
+        let before = self
+            .words(line)
+            .into_iter()
+            .rev()
+            .find(|&(start, _)| start < column);
+        let found = before.map(|(start, _)| (line, start)).or_else(|| {
+            (0..line)
+                .rev()
+                .find_map(|line| self.words(line).last().map(|&(start, _)| (line, start)))
+        });
+        if let Some((line, column)) = found {
+            self.put(line, column);
+        }
+    }
+
+    /// To the end of this word, or of the next, on this line or a later one.
+    pub fn word_end(&mut self) {
+        let (line, column) = self.cursor;
+        let next = self.words(line).into_iter().find(|&(_, end)| end > column);
+        let found = next.map(|(_, end)| (line, end)).or_else(|| {
+            (line + 1..self.lines.len())
+                .find_map(|line| self.words(line).first().map(|&(_, end)| (line, end)))
+        });
+        if let Some((line, column)) = found {
+            self.put(line, column);
+        }
+    }
+
+    /// To the next line with nothing on it, or the one before: the gaps between blocks.
+    pub fn paragraph(&mut self, forward: bool) {
+        let blank = |line: &usize| self.words(*line).is_empty();
+        let line = if forward {
+            (self.cursor.0 + 1..self.lines.len()).find(blank)
+        } else {
+            (0..self.cursor.0).rev().find(blank)
+        };
+        let end = if forward { usize::MAX } else { 0 };
+        self.put(line.unwrap_or(end), 0);
+    }
+
+    // --- Links and pictures ---
+
+    /// What the cursor is on, if it's a link or a picture.
+    pub fn target(&self) -> Option<&Target> {
+        self.mark_at(self.cursor).map(|mark| &mark.target)
+    }
+
+    fn mark_at(&self, (line, column): (usize, usize)) -> Option<&Mark> {
+        self.marks
+            .iter()
+            .find(|mark| mark.line == line && mark.columns.contains(&column))
+    }
+
+    /// Where a link goes.
+    pub fn link(&self, link: usize) -> Option<&str> {
+        self.doc.links.get(link).map(String::as_str)
+    }
+
+    /// To the next link after the cursor, or the one before it. False when there isn't one.
+    pub fn next_mark(&mut self, forward: bool) -> bool {
+        let here = self.target().cloned();
+        let cursor = self.cursor;
+        // Pictures are passed over: in a post full of them they'd be most of the stops.
+        let other = |mark: &&Mark| {
+            matches!(mark.target, Target::Link(_)) && Some(&mark.target) != here.as_ref()
+        };
+        let found = if forward {
+            self.marks
+                .iter()
+                .filter(|mark| (mark.line, mark.columns.start) > cursor)
+                .find(other)
+        } else {
+            let before = self
+                .marks
+                .iter()
+                .rev()
+                .filter(|mark| (mark.line, mark.columns.start) < cursor)
+                .find(other);
+            // To where it starts, when it's wrapped over lines or is a picture of many rows.
+            before.and_then(|found| self.marks.iter().find(|mark| mark.target == found.target))
+        };
+        let Some(mark) = found else { return false };
+        self.put(mark.line, mark.columns.start);
+        true
+    }
+}

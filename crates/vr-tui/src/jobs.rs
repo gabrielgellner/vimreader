@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use vr_core::fetch::{Client, Fetched, Outcome};
+use vr_core::fetch::{Article, Client, Fetched, Outcome};
 use vr_core::store::Feed;
 
 use crate::graphics::{self, Picture};
@@ -29,7 +29,7 @@ pub enum Done {
     /// A post's own page was fetched for its article, as HTML.
     Article {
         post_id: i64,
-        result: Result<String, String>,
+        result: Result<Article, String>,
     },
     /// One of a post's pictures was fetched and made ready to send to the terminal.
     Picture {

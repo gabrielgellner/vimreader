@@ -1,7 +1,9 @@
 //! A post's blocks as lines of a given width: paragraphs wrapped at words, quotes behind a bar,
-//! lists hung from their markers, code and tables kept on their own lines.
+//! lists hung from their markers, code and tables kept on their own lines. With the lines come
+//! the marks: where in them each link and picture is, for the cursor to act on.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -23,163 +25,239 @@ pub struct Placed {
 /// The pictures that have arrived, by address.
 pub type Pictures = HashMap<String, Placed>;
 
-/// A post laid out: its lines, and the line each of its top-level blocks starts at.
+/// What a stretch of a line is, beyond its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A link, as an index into the post's links.
+    Link(usize),
+    /// A picture, by its address.
+    Picture(String),
+}
+
+/// A stretch of one line that is a link or a picture. A link wrapped over two lines has a mark
+/// on each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub line: usize,
+    pub columns: Range<usize>,
+    pub target: Target,
+}
+
+/// A post laid out: its lines, the line each of its top-level blocks starts at, and its marks in
+/// reading order.
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
     pub starts: Vec<usize>,
+    pub marks: Vec<Mark>,
+}
+
+/// What laying out is given and what it gathers on the way.
+struct Page<'a> {
+    lines: Vec<Line<'static>>,
+    marks: Vec<Mark>,
+    pictures: &'a Pictures,
+    width: usize,
 }
 
 pub fn lay_out(doc: &Doc, width: usize, pictures: &Pictures) -> Laid {
-    let mut lines = Vec::new();
+    let mut page = Page {
+        lines: Vec::new(),
+        marks: Vec::new(),
+        pictures,
+        width: width.max(20),
+    };
     let mut starts = Vec::new();
     for block in &doc.blocks {
-        if !lines.is_empty() {
-            lines.push(Line::raw(""));
+        if !page.lines.is_empty() {
+            page.lines.push(Line::raw(""));
         }
-        starts.push(lines.len());
-        let one = std::slice::from_ref(block);
-        blocks(&mut lines, one, &[], &[], width.max(20), false, pictures);
+        starts.push(page.lines.len());
+        page.blocks(std::slice::from_ref(block), &[], &[], false);
     }
-    Laid { lines, starts }
+    Laid {
+        lines: page.lines,
+        starts,
+        marks: page.marks,
+    }
 }
 
 fn width_of(spans: &[Span]) -> usize {
     spans.iter().map(|span| span.content.width()).sum()
 }
 
-fn prefixed(prefix: &[Span<'static>], rest: Spans) -> Line<'static> {
-    Line::from(prefix.iter().cloned().chain(rest).collect::<Spans>())
-}
-
-/// Lays out blocks one under another, a blank line between. The first line of the first block
-/// goes after `first`, every other line after `rest`: a list item's marker and its indent.
-fn blocks(
-    lines: &mut Vec<Line<'static>>,
-    all: &[Block],
-    first: &[Span<'static>],
-    rest: &[Span<'static>],
-    width: usize,
-    in_item: bool,
-    pictures: &Pictures,
-) {
-    for (index, block) in all.iter().enumerate() {
-        let first = if index == 0 { first } else { rest };
-        // A list inside an item sits tight under the line that introduces it.
-        let tight = in_item && matches!(block, Block::List { .. });
-        if index > 0 && !tight {
-            let mut blank = prefixed(rest, vec![]);
-            trim_end(&mut blank);
-            lines.push(blank);
+impl Page<'_> {
+    /// Adds wrapped rows, the first after `first` and the others after `rest`, with their links
+    /// as marks.
+    fn rows(&mut self, wrapped: Wrapped, first: &[Span<'static>], rest: &[Span<'static>]) {
+        let from = self.lines.len();
+        for (row, spans) in wrapped.rows.into_iter().enumerate() {
+            let prefix = if row == 0 { first } else { rest };
+            self.lines.push(Line::from(
+                prefix.iter().cloned().chain(spans).collect::<Spans>(),
+            ));
         }
-        let room = width.saturating_sub(width_of(rest)).max(8);
-        match block {
-            Block::Paragraph(inlines) => {
-                for (row, spans) in wrap(inlines, room, Style::new()).into_iter().enumerate() {
-                    lines.push(prefixed(if row == 0 { first } else { rest }, spans));
-                }
-            }
-            Block::Heading { level, inlines } => {
-                let style = if *level <= 2 {
-                    theme::heading()
-                } else {
-                    theme::bold()
-                };
-                for (row, spans) in wrap(inlines, room, style).into_iter().enumerate() {
-                    lines.push(prefixed(if row == 0 { first } else { rest }, spans));
-                }
-            }
-            Block::Quote(inner) => {
-                let bar = Span::styled("│ ", theme::faint());
-                let with_bar = |prefix: &[Span<'static>]| {
-                    prefix
-                        .iter()
-                        .cloned()
-                        .chain([bar.clone()])
-                        .collect::<Spans>()
-                };
-                blocks(
-                    lines,
-                    inner,
-                    &with_bar(first),
-                    &with_bar(rest),
-                    width,
-                    false,
-                    pictures,
-                );
-            }
-            Block::List { ordered, items } => {
-                for (number, item) in items.iter().enumerate() {
-                    let marker = if *ordered {
-                        format!("{}. ", number + 1)
-                    } else {
-                        "• ".to_string()
-                    };
-                    let indent = " ".repeat(marker.width());
-                    let lead = if number == 0 { first } else { rest };
-                    let item_first: Spans = lead
-                        .iter()
-                        .cloned()
-                        .chain([Span::styled(marker, theme::faint())])
-                        .collect();
-                    let item_rest: Spans =
-                        rest.iter().cloned().chain([Span::raw(indent)]).collect();
-                    blocks(lines, item, &item_first, &item_rest, width, true, pictures);
-                }
-            }
-            Block::Code(code) => {
-                for (row, text) in code.lines().enumerate() {
-                    let text = text.replace('\t', "    ");
-                    let span = Span::styled(format!("  {text}"), Style::new().fg(theme::CODE));
-                    lines.push(prefixed(if row == 0 { first } else { rest }, vec![span]));
-                }
-            }
-            Block::Image { src, .. } if pictures.contains_key(src) => {
-                let placed = pictures[src];
-                let columns = placed.columns.min(room);
-                let style = Style::new().fg(graphics::id_color(placed.id));
-                for row in 0..placed.rows {
-                    let spans = vec![
-                        Span::raw(" ".repeat((room - columns) / 2)),
-                        Span::styled(graphics::placeholder_row(row, columns), style),
-                    ];
-                    lines.push(prefixed(if row == 0 { first } else { rest }, spans));
-                }
-            }
-            Block::Image { alt, .. } => {
-                let label = if alt.is_empty() {
-                    "▣ image".to_string()
-                } else {
-                    format!("▣ {alt}")
-                };
-                let inline = Inline {
-                    text: label,
-                    style: Default::default(),
-                    link: None,
-                };
-                for (row, spans) in wrap(&[inline], room, theme::faint())
-                    .into_iter()
-                    .enumerate()
-                {
-                    lines.push(prefixed(if row == 0 { first } else { rest }, spans));
-                }
-            }
-            Block::Table(rows) => {
-                for (row, spans) in table(rows, room).into_iter().enumerate() {
-                    lines.push(prefixed(if row == 0 { first } else { rest }, spans));
-                }
-            }
-            Block::Rule => {
-                let rule = Span::styled("─".repeat(room.min(24)), theme::faint());
-                lines.push(prefixed(first, vec![rule]));
-            }
+        for (row, columns, link) in wrapped.links {
+            let indent = width_of(if row == 0 { first } else { rest });
+            self.marks.push(Mark {
+                line: from + row,
+                columns: columns.start + indent..columns.end + indent,
+                target: Target::Link(link),
+            });
         }
     }
-}
 
-/// Takes the white space off a line's end, so a quote's blank line is its bar alone.
-fn trim_end(line: &mut Line<'static>) {
-    if let Some(last) = line.spans.last_mut() {
-        last.content = last.content.trim_end().to_string().into();
+    /// Adds one row that is all, after its indent, a picture or the words standing for one.
+    fn picture_row(&mut self, prefix: &[Span<'static>], spans: Spans, src: &str) {
+        let indent = width_of(prefix) + spans.first().map_or(0, |pad| pad.content.width());
+        let end = width_of(prefix) + width_of(&spans);
+        self.marks.push(Mark {
+            line: self.lines.len(),
+            columns: indent..end.max(indent + 1),
+            target: Target::Picture(src.to_string()),
+        });
+        self.lines.push(Line::from(
+            prefix.iter().cloned().chain(spans).collect::<Spans>(),
+        ));
+    }
+
+    /// Lays out blocks one under another, a blank line between. The first line of the first
+    /// block goes after `first`, every other line after `rest`: a list item's marker and its
+    /// indent.
+    fn blocks(
+        &mut self,
+        all: &[Block],
+        first: &[Span<'static>],
+        rest: &[Span<'static>],
+        in_item: bool,
+    ) {
+        for (index, block) in all.iter().enumerate() {
+            let first = if index == 0 { first } else { rest };
+            // A list inside an item sits tight under the line that introduces it.
+            let tight = in_item && matches!(block, Block::List { .. });
+            if index > 0 && !tight {
+                // A quote's blank line is its bar alone.
+                let mut blank = Line::from(rest.to_vec());
+                if let Some(last) = blank.spans.last_mut() {
+                    last.content = last.content.trim_end().to_string().into();
+                }
+                self.lines.push(blank);
+            }
+            let room = self.width.saturating_sub(width_of(rest)).max(8);
+            match block {
+                Block::Paragraph(inlines) => {
+                    self.rows(wrap_marked(inlines, room, Style::new()), first, rest);
+                }
+                Block::Heading { level, inlines } => {
+                    let style = if *level <= 2 {
+                        theme::heading()
+                    } else {
+                        theme::bold()
+                    };
+                    self.rows(wrap_marked(inlines, room, style), first, rest);
+                }
+                Block::Quote(inner) => {
+                    let bar = Span::styled("│ ", theme::faint());
+                    let with_bar = |prefix: &[Span<'static>]| {
+                        prefix
+                            .iter()
+                            .cloned()
+                            .chain([bar.clone()])
+                            .collect::<Spans>()
+                    };
+                    self.blocks(inner, &with_bar(first), &with_bar(rest), false);
+                }
+                Block::List { ordered, items } => {
+                    for (number, item) in items.iter().enumerate() {
+                        let marker = if *ordered {
+                            format!("{}. ", number + 1)
+                        } else {
+                            "• ".to_string()
+                        };
+                        let indent = " ".repeat(marker.width());
+                        let lead = if number == 0 { first } else { rest };
+                        let item_first: Spans = lead
+                            .iter()
+                            .cloned()
+                            .chain([Span::styled(marker, theme::faint())])
+                            .collect();
+                        let item_rest: Spans =
+                            rest.iter().cloned().chain([Span::raw(indent)]).collect();
+                        self.blocks(item, &item_first, &item_rest, true);
+                    }
+                }
+                Block::Code(code) => {
+                    let style = Style::new().fg(theme::CODE);
+                    let rows = code
+                        .lines()
+                        .map(|text| {
+                            vec![Span::styled(
+                                format!("  {}", text.replace('\t', "    ")),
+                                style,
+                            )]
+                        })
+                        .collect();
+                    self.rows(
+                        Wrapped {
+                            rows,
+                            links: Vec::new(),
+                        },
+                        first,
+                        rest,
+                    );
+                }
+                Block::Image { src, .. } if self.pictures.contains_key(src) => {
+                    let placed = self.pictures[src];
+                    let columns = placed.columns.min(room);
+                    let style = Style::new().fg(graphics::id_color(placed.id));
+                    for row in 0..placed.rows {
+                        let spans = vec![
+                            Span::raw(" ".repeat((room - columns) / 2)),
+                            Span::styled(graphics::placeholder_row(row, columns), style),
+                        ];
+                        self.picture_row(if row == 0 { first } else { rest }, spans, src);
+                    }
+                }
+                Block::Image { src, alt } => {
+                    let label = if alt.is_empty() {
+                        "▣ image".to_string()
+                    } else {
+                        format!("▣ {alt}")
+                    };
+                    let inline = Inline {
+                        text: label,
+                        style: Default::default(),
+                        link: None,
+                    };
+                    let rows = wrap(&[inline], room, theme::faint());
+                    for (row, mut spans) in rows.into_iter().enumerate() {
+                        spans.insert(0, Span::raw(""));
+                        self.picture_row(if row == 0 { first } else { rest }, spans, src);
+                    }
+                }
+                Block::Table(rows) => {
+                    let rows = table(rows, room);
+                    self.rows(
+                        Wrapped {
+                            rows,
+                            links: Vec::new(),
+                        },
+                        first,
+                        rest,
+                    );
+                }
+                Block::Rule => {
+                    let rule = Span::styled("─".repeat(room.min(24)), theme::faint());
+                    self.rows(
+                        Wrapped {
+                            rows: vec![vec![rule]],
+                            links: Vec::new(),
+                        },
+                        first,
+                        rest,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -203,16 +281,19 @@ fn style_of(inline: &Inline, base: Style) -> Style {
     style
 }
 
-/// A word: its pieces, each in its own style, and the style of the space before it if there was
-/// one. A piece's style changes mid-word where a link ends against a full stop.
+/// A piece of a word: its text, its style, and the link it's part of.
+type Piece = (String, Style, Option<usize>);
+
+/// A word: its pieces, and the style of the space before it if there was one. A piece's style
+/// changes mid-word where a link ends against a full stop.
 enum Token {
-    Word(Vec<(String, Style)>, Option<Style>),
+    Word(Vec<Piece>, Option<Style>),
     Break,
 }
 
 fn tokens(inlines: &[Inline], base: Style) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let mut word: Vec<(String, Style)> = Vec::new();
+    let mut word: Vec<Piece> = Vec::new();
     let mut before = None;
     for inline in inlines {
         if inline.text == "\n" {
@@ -232,7 +313,7 @@ fn tokens(inlines: &[Inline], base: Style) -> Vec<Token> {
                 before = Some(style);
             }
             if !part.is_empty() {
-                word.push((part.to_string(), style));
+                word.push((part.to_string(), style, inline.link));
             }
         }
     }
@@ -242,24 +323,54 @@ fn tokens(inlines: &[Inline], base: Style) -> Vec<Token> {
     tokens
 }
 
+/// Wrapped text: its rows, and where each link is, as a row, its columns there, and the link.
+pub struct Wrapped {
+    pub rows: Vec<Spans>,
+    pub links: Vec<(usize, Range<usize>, usize)>,
+}
+
+impl Wrapped {
+    /// Notes that columns of a row are part of a link, joining them to the stretch before when
+    /// that is the same link with at most a space between.
+    fn mark(&mut self, row: usize, columns: Range<usize>, link: Option<usize>) {
+        let Some(link) = link else { return };
+        match self.links.last_mut() {
+            Some((last_row, last, last_link))
+                if *last_row == row && *last_link == link && last.end + 1 >= columns.start =>
+            {
+                last.end = columns.end;
+            }
+            _ => self.links.push((row, columns, link)),
+        }
+    }
+}
+
 /// Wraps runs of text at words. A word wider than the line is cut where the line ends.
 pub fn wrap(inlines: &[Inline], width: usize, base: Style) -> Vec<Spans> {
-    let mut lines: Vec<Spans> = Vec::new();
+    wrap_marked(inlines, width, base).rows
+}
+
+/// Wraps runs of text at words, and says where the links ended up.
+pub fn wrap_marked(inlines: &[Inline], width: usize, base: Style) -> Wrapped {
+    let mut wrapped = Wrapped {
+        rows: Vec::new(),
+        links: Vec::new(),
+    };
     let mut line: Spans = Vec::new();
     let mut used = 0;
     for token in tokens(inlines, base) {
         let (pieces, before) = match token {
             Token::Break => {
-                lines.push(std::mem::take(&mut line));
+                wrapped.rows.push(std::mem::take(&mut line));
                 used = 0;
                 continue;
             }
             Token::Word(pieces, before) => (pieces, before),
         };
-        let word: usize = pieces.iter().map(|(text, _)| text.width()).sum();
+        let word: usize = pieces.iter().map(|(text, ..)| text.width()).sum();
         let space = usize::from(used > 0 && before.is_some());
         if used > 0 && used + space + word > width {
-            lines.push(std::mem::take(&mut line));
+            wrapped.rows.push(std::mem::take(&mut line));
             used = 0;
         } else if space == 1 {
             // A space between two words of one link is underlined with them.
@@ -267,34 +378,37 @@ pub fn wrap(inlines: &[Inline], width: usize, base: Style) -> Vec<Spans> {
             line.push(Span::styled(" ", style));
             used += 1;
         }
-        if word <= width {
-            used += word;
-            line.extend(
-                pieces
-                    .into_iter()
-                    .map(|(text, style)| Span::styled(text, style)),
-            );
-            continue;
-        }
-        for (text, style) in pieces {
+        for (text, style, link) in pieces {
+            if word <= width {
+                let wide = text.width();
+                wrapped.mark(wrapped.rows.len(), used..used + wide, link);
+                used += wide;
+                line.push(Span::styled(text, style));
+                continue;
+            }
+            // A word wider than the line, cut where each line ends.
             let mut piece = String::new();
+            let mut start = used;
             for character in text.chars() {
                 let wide = character.width().unwrap_or(0);
                 if used + wide > width && used > 0 {
+                    wrapped.mark(wrapped.rows.len(), start..used, link);
                     line.push(Span::styled(std::mem::take(&mut piece), style));
-                    lines.push(std::mem::take(&mut line));
+                    wrapped.rows.push(std::mem::take(&mut line));
                     used = 0;
+                    start = 0;
                 }
                 piece.push(character);
                 used += wide;
             }
+            wrapped.mark(wrapped.rows.len(), start..used, link);
             line.push(Span::styled(piece, style));
         }
     }
     if !line.is_empty() {
-        lines.push(line);
+        wrapped.rows.push(line);
     }
-    lines
+    wrapped
 }
 
 /// Text cut to a width, with `…` where it was cut, and padded to it.
@@ -468,6 +582,36 @@ mod tests {
         assert_eq!(row.spans[0].content, " ".repeat(8));
         assert_eq!(row.spans[1].content, graphics::placeholder_row(1, 4));
         assert_eq!(row.spans[1].style.fg, Some(graphics::id_color(9)));
+    }
+
+    #[test]
+    fn links_and_pictures_are_marked_where_they_land() {
+        let html = "<blockquote><p>aaaa <a href='https://x.example/'>bbbb cccc dddd</a>. \
+                    <a href='https://y.example/'>eeee</a></p></blockquote>\
+                    <img src='https://a.example/p.png' alt='A chart'>";
+        let laid = lay_out(&doc::parse(html, None), 20, &Pictures::new());
+        assert_eq!(
+            text(&laid.lines),
+            ["│ aaaa bbbb cccc", "│ dddd. eeee", "", "▣ A chart"]
+        );
+        let link = |line, columns, link| Mark {
+            line,
+            columns,
+            target: Target::Link(link),
+        };
+        assert_eq!(
+            laid.marks,
+            [
+                link(0, 7..16, 0),
+                link(1, 2..6, 0),
+                link(1, 8..12, 1),
+                Mark {
+                    line: 3,
+                    columns: 0..9,
+                    target: Target::Picture("https://a.example/p.png".into()),
+                },
+            ]
+        );
     }
 
     #[test]

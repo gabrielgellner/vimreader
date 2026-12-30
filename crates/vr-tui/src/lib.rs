@@ -5,6 +5,7 @@
 //!   tests run it with no terminal.
 //! - [`layout`]: a post's blocks wrapped to a column of text.
 //! - [`graphics`]: pictures, with kitty's graphics protocol.
+//! - `reader`: one post laid out to read, and the cursor that moves through it.
 //! - [`jobs`]: fetching, on threads of its own.
 //! - [`run`]: the terminal, and the loop that reads keys and draws.
 
@@ -12,6 +13,7 @@ pub mod app;
 pub mod graphics;
 pub mod jobs;
 pub mod layout;
+mod reader;
 pub mod run;
 mod theme;
 
