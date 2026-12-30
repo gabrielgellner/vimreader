@@ -61,3 +61,7 @@ changed for someone using the program.
 A working spike, on the way to a daily driver: subscribe, fetch, the outline, a reader that
 remembers its place, `feeds.toml`, and the full text for feeds that only carry summaries. What's
 next is in the [issues](https://github.com/gabrielgellner/vimreader/issues).
+
+## Licence
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
