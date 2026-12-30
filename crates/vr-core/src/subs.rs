@@ -1,0 +1,290 @@
+//! The subscriptions as a file to edit by hand, `feeds.toml`:
+//!
+//! ```toml
+//! [[feed]]
+//! url = "dynomight.net"        # a site, or its feed's own address
+//!
+//! [[feed]]
+//! url = "https://simonwillison.net/atom/everything/"
+//! title = "Simon Willison"     # shown in place of the feed's own title
+//! ```
+//!
+//! The program subscribes to whatever the file lists that the database doesn't have, so a fresh
+//! database fills itself. Subscribing and unsubscribing in the program edit the file, keeping its
+//! comments and layout.
+
+use std::path::{Path, PathBuf};
+
+use toml_edit::{DocumentMut, Item, value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The address as written: a site or a feed.
+    pub url: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SubsError {
+    #[error("{0}: {1}")]
+    Io(String, std::io::Error),
+    #[error("{0}: {1}")]
+    Toml(String, String),
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedsFile {
+    path: PathBuf,
+}
+
+const HEADER: &str = "# vimreader's subscriptions. Each is a site or its feed's address, and may have a title\n\
+                      # to show in place of the feed's own. Edit it freely: what's listed here and not yet\n\
+                      # subscribed to is subscribed to at start, or with :sync.\n";
+
+impl FeedsFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn name(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    /// The file as a document. One that isn't there yet is empty but for its heading.
+    fn document(&self) -> Result<DocumentMut, SubsError> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HEADER.to_string(),
+            Err(error) => return Err(SubsError::Io(self.name(), error)),
+        };
+        let document: DocumentMut = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| SubsError::Toml(self.name(), e.to_string()))?;
+        match document.get("feed") {
+            None | Some(Item::ArrayOfTables(_)) => Ok(document),
+            Some(_) => Err(SubsError::Toml(
+                self.name(),
+                "feed must be written as [[feed]]".into(),
+            )),
+        }
+    }
+
+    fn write(&self, document: &DocumentMut) -> Result<(), SubsError> {
+        let io = |error| SubsError::Io(self.name(), error);
+        if let Some(folder) = self.path.parent() {
+            std::fs::create_dir_all(folder).map_err(io)?;
+        }
+        std::fs::write(&self.path, document.to_string()).map_err(io)
+    }
+
+    /// What the file lists, in its order. Nothing when there's no file.
+    pub fn read(&self) -> Result<Vec<Entry>, SubsError> {
+        let document = self.document()?;
+        let Some(feeds) = document.get("feed").and_then(Item::as_array_of_tables) else {
+            return Ok(Vec::new());
+        };
+        feeds
+            .iter()
+            .enumerate()
+            .map(|(index, table)| {
+                let text = |key: &str| {
+                    table
+                        .get(key)
+                        .and_then(Item::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                let url = text("url").ok_or_else(|| {
+                    SubsError::Toml(
+                        self.name(),
+                        format!("[[feed]] number {} has no url", index + 1),
+                    )
+                })?;
+                Ok(Entry {
+                    url: url.to_string(),
+                    title: text("title").map(str::to_string),
+                })
+            })
+            .collect()
+    }
+
+    /// Lists a feed, at the end, unless an entry with that address is there. True when it was
+    /// added.
+    pub fn add(&self, url: &str, title: Option<&str>) -> Result<bool, SubsError> {
+        if self.read()?.iter().any(|entry| entry.url == url) {
+            return Ok(false);
+        }
+        // Written onto the file's end as text, so nothing above it moves.
+        let mut text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HEADER.to_string(),
+            Err(error) => return Err(SubsError::Io(self.name(), error)),
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("\n[[feed]]\nurl = {}\n", value(url)));
+        if let Some(title) = title {
+            text.push_str(&format!("title = {}\n", value(title)));
+        }
+        let io = |error| SubsError::Io(self.name(), error);
+        if let Some(folder) = self.path.parent() {
+            std::fs::create_dir_all(folder).map_err(io)?;
+        }
+        std::fs::write(&self.path, text).map_err(io)?;
+        Ok(true)
+    }
+
+    /// Takes out every entry with one of these addresses. Returns how many went.
+    pub fn remove(&self, urls: &[&str]) -> Result<usize, SubsError> {
+        let mut document = self.document()?;
+        let Some(feeds) = document
+            .get_mut("feed")
+            .and_then(Item::as_array_of_tables_mut)
+        else {
+            return Ok(0);
+        };
+        // A comment straight above an entry goes with it. One set apart by a blank line, as the
+        // file's heading is, stays: it's handed to the entry after, or to the file's end.
+        let mut kept = Vec::new();
+        let mut carried = String::new();
+        let mut removed = 0;
+        for mut table in feeds.iter().cloned() {
+            let prefix = table
+                .decor()
+                .prefix()
+                .and_then(|prefix| prefix.as_str())
+                .unwrap_or("");
+            let listed = table
+                .get("url")
+                .and_then(Item::as_str)
+                .is_some_and(|url| urls.contains(&url.trim()));
+            if listed {
+                let apart = prefix.rfind("\n\n").map_or(0, |at| at + 2);
+                carried.push_str(&prefix[..apart]);
+                removed += 1;
+            } else {
+                if !carried.is_empty() {
+                    // The blank line that set the comment apart is already in what's carried.
+                    let prefix = format!(
+                        "{}{}",
+                        std::mem::take(&mut carried),
+                        prefix.trim_start_matches('\n')
+                    );
+                    table.decor_mut().set_prefix(prefix);
+                }
+                kept.push(table);
+            }
+        }
+        feeds.clear();
+        kept.into_iter().for_each(|table| feeds.push(table));
+        if !carried.is_empty() {
+            let trailing = document.trailing().as_str().unwrap_or("").to_string();
+            document.set_trailing(format!("{}\n{trailing}", carried.trim_end_matches('\n')));
+        }
+        if removed > 0 {
+            self.write(&document)?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, text: Option<&str>) -> FeedsFile {
+        let folder =
+            std::env::temp_dir().join(format!("vimreader-subs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let file = FeedsFile::new(folder.join("nested/feeds.toml"));
+        if let Some(text) = text {
+            std::fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+            std::fs::write(file.path(), text).unwrap();
+        }
+        file
+    }
+
+    #[test]
+    fn reads_what_is_listed() {
+        let file = file(
+            "reads",
+            Some(
+                "# mine\n[[feed]]\nurl = \" dynomight.net \"\n\n[[feed]]\nurl = \"https://a.example/feed\"\ntitle = \"A\"\n",
+            ),
+        );
+        assert_eq!(
+            file.read().unwrap(),
+            [
+                Entry {
+                    url: "dynomight.net".into(),
+                    title: None
+                },
+                Entry {
+                    url: "https://a.example/feed".into(),
+                    title: Some("A".into())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn no_file_is_no_feeds_and_adding_makes_one() {
+        let file = file("adds", None);
+        assert!(file.read().unwrap().is_empty());
+        assert!(file.add("https://a.example/feed", None).unwrap());
+        assert!(!file.add("https://a.example/feed", None).unwrap());
+        assert!(file.add("b.example", Some("B")).unwrap());
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert!(text.starts_with("# vimreader's subscriptions"), "{text}");
+        assert!(text.ends_with(":sync.\n\n[[feed]]\nurl = \"https://a.example/feed\"\n\n[[feed]]\nurl = \"b.example\"\ntitle = \"B\"\n"), "{text}");
+        assert_eq!(file.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removing_keeps_the_comments() {
+        let file = file(
+            "removes",
+            Some(
+                "# mine\n\n# the good one\n[[feed]]\nurl = \"a.example\" # a note\n\n[[feed]]\nurl = \"b.example\"\n",
+            ),
+        );
+        assert_eq!(file.remove(&["b.example", "c.example"]).unwrap(), 1);
+        let left = "# mine\n\n# the good one\n[[feed]]\nurl = \"a.example\" # a note\n";
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), left);
+        // The first entry's own comment goes with it, and the file's heading stays.
+        file.add("c.example", None).unwrap();
+        assert_eq!(file.remove(&["a.example"]).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            "# mine\n\n[[feed]]\nurl = \"c.example\"\n"
+        );
+        assert_eq!(file.remove(&["c.example"]).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "# mine\n");
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let no_url = file("no-url", Some("[[feed]]\ntitle = \"A\"\n"));
+        assert!(
+            no_url
+                .read()
+                .unwrap_err()
+                .to_string()
+                .ends_with("[[feed]] number 1 has no url")
+        );
+        let wrong = file("wrong", Some("feed = [\"a.example\"]\n"));
+        assert!(
+            wrong
+                .read()
+                .unwrap_err()
+                .to_string()
+                .ends_with("feed must be written as [[feed]]")
+        );
+        assert!(file("broken", Some("[[feed\n")).read().is_err());
+    }
+}

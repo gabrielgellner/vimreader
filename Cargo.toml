@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/vr-core", "crates/vr-tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/gabrielgellner/vimreader"
+rust-version = "1.100.0"
+
+[workspace.lints.clippy]
+match_same_arms = "warn"
+redundant_clone = "warn"
+
+[workspace.dependencies]
+vr-core = { path = "crates/vr-core" }

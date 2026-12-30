@@ -1,0 +1,23 @@
+[package]
+name = "vr-core"
+description = "What vimreader knows without a terminal: the store, fetching, and a post as blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dom_smoothie = "0.20.0"
+ego-tree = "0.11"
+feed-rs = "3.1.1"
+roxmltree = "0.21.3"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+scraper = "0.29.0"
+thiserror = "2.0.27"
+toml_edit = "0.25.22"
+ureq = "3.6.1"
+url = "2.5.9"
+
+[lints]
+workspace = true

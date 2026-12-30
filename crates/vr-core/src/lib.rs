@@ -1,0 +1,21 @@
+//! What vimreader knows without a terminal: the subscriptions and their posts on disk, how a feed
+//! is fetched and found, and a post's HTML as blocks a reader can lay out.
+//!
+//! - [`store`]: the SQLite file. Feeds, posts, what has been read and how far.
+//! - [`fetch`]: HTTP, feed parsing, and finding a site's feed from its address.
+//! - [`opml`]: a list of subscriptions from another reader.
+//! - [`subs`]: `feeds.toml`, the subscriptions as a file to edit by hand.
+//! - [`doc`]: a post's HTML as headings, paragraphs, quotes, lists, code and images.
+
+pub mod doc;
+pub mod fetch;
+pub mod opml;
+pub mod store;
+pub mod subs;
+
+/// Seconds since 1970, now.
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}

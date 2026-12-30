@@ -1,0 +1,1573 @@
+//! The program's state, what each key does to it, and how it's drawn.
+//!
+//! Home is an outline: every subscription, the one that published last on top, with its latest
+//! posts folded under it. There are no unread counts. A post that has been read dims and stays
+//! where it is. Opening a post puts the reader over the outline.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+use vr_core::doc::{self, Doc, Inline};
+use vr_core::fetch::{Fetched, Outcome};
+use vr_core::opml;
+use vr_core::store::{Feed, Post, PostHead, Store, StoreError};
+use vr_core::subs::{Entry, FeedsFile};
+
+use crate::jobs::{Done, Jobs};
+use crate::layout::{fit, lay_out, wrap};
+use crate::theme;
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+/// How many posts an open subscription shows before it's opened all the way.
+const RECENT: usize = 3;
+/// The widest the outline and a post's text are drawn.
+const OUTLINE_WIDTH: u16 = 100;
+const TEXT_WIDTH: u16 = 76;
+/// The lines kept between the cursor and the window's edge.
+const SCROLL_OFF: usize = 3;
+/// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries, and its
+/// posts' own pages are fetched for their articles.
+const SUMMARY_FEED: usize = 1500;
+
+const HELP: &[(&str, &str)] = &[
+    ("j k", "down, up"),
+    ("J K", "next, previous subscription"),
+    ("gg G", "top, bottom"),
+    ("C-d C-u", "half a page down, up"),
+    ("l Enter", "read the post, or show all of a subscription's"),
+    ("h", "to the post's subscription, or fold it"),
+    ("za zo zc", "fold: toggle, open, close"),
+    (
+        "zO zM zR",
+        "show all posts, close every fold, open every fold",
+    ),
+    ("o", "open in the browser"),
+    ("m", "mark read or not read"),
+    ("r", "fetch every subscription"),
+    ("/", "search subscriptions and titles, Esc to clear"),
+    (
+        "] [",
+        "in a post: the next, the previous from the same blog",
+    ),
+    (
+        "f",
+        "in a post: the full text from its page, or back to the feed's",
+    ),
+    (":add <address>", "subscribe to a site or a feed"),
+    (":import <file>", "subscribe to an OPML file's feeds"),
+    (
+        ":sync",
+        "subscribe to what feeds.toml lists and isn't here yet",
+    ),
+    (":unsubscribe", "drop the subscription under the cursor"),
+    ("q", "back, or quit"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fold {
+    Closed,
+    Recent,
+    All,
+}
+
+struct FeedView {
+    feed: Feed,
+    /// Newest first.
+    posts: Vec<PostHead>,
+}
+
+/// A line of the outline, as indices into `feeds` and a feed's `posts`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Row {
+    Feed(usize),
+    Post(usize, usize),
+}
+
+/// What the cursor is on, by id, to find it again after the outline is rebuilt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Under {
+    Feed(i64),
+    Post(i64),
+}
+
+#[derive(PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Command(String),
+    Search,
+}
+
+struct Reader {
+    post: Post,
+    feed_title: String,
+    doc: Doc,
+    /// Whether the article from the post's page is shown, and not the feed's text.
+    full: bool,
+    lines: Vec<Line<'static>>,
+    /// The width `lines` were laid out for. Zero before the first drawing.
+    width: usize,
+    top: usize,
+    height: usize,
+}
+
+pub struct App {
+    store: Store,
+    jobs: Jobs,
+    feeds: Vec<FeedView>,
+    folds: HashMap<i64, Fold>,
+    rows: Vec<Row>,
+    cursor: usize,
+    top: usize,
+    height: usize,
+    mode: Mode,
+    filter: String,
+    reader: Option<Reader>,
+    status: String,
+    /// Fetches asked for and not yet back, out of how many, and the posts they've brought.
+    pending: usize,
+    asked: usize,
+    new_posts: usize,
+    /// `g` or `z`, waiting for its second key.
+    prefix: Option<char>,
+    help: bool,
+    /// `feeds.toml`, when the program keeps one, and the entries of it being looked up, by address.
+    feeds_file: Option<FeedsFile>,
+    syncing: HashMap<String, Entry>,
+    /// The entries of this sync that no feed was found for.
+    not_found: Vec<String>,
+    /// The posts whose pages are being fetched, and those whose pages gave no article.
+    fetching: std::collections::HashSet<i64>,
+    no_article: std::collections::HashSet<i64>,
+    pub quit: bool,
+    now: i64,
+}
+
+/// Subscribes to a feed that was just fetched, and keeps its posts. `entry` is the line of
+/// `feeds.toml` it was looked up for, if it was, whose address is remembered and whose title is
+/// used. Returns the feed's id, its title, and how many posts are new.
+pub fn subscribe(
+    store: &mut Store,
+    url: &str,
+    fetched: &Fetched,
+    entry: Option<&Entry>,
+) -> Result<(i64, String, usize)> {
+    let title = entry
+        .and_then(|entry| entry.title.clone())
+        .or_else(|| fetched.title.clone())
+        .unwrap_or_else(|| host_of(url));
+    let source = entry.map(|entry| entry.url.as_str());
+    let (id, _) = store.add_feed(url, &title, fetched.site_url.as_deref(), source)?;
+    let new = store.save_fetch(id, fetched, vr_core::now())?;
+    Ok((id, title, new))
+}
+
+/// What `feeds.toml` lists that isn't subscribed to. An entry is subscribed to when a feed was
+/// found from its address before, or has that address itself, and such a feed takes the entry's
+/// title if it gives one.
+pub fn not_subscribed(
+    store: &Store,
+    file: &FeedsFile,
+) -> std::result::Result<Vec<Entry>, Box<dyn std::error::Error>> {
+    let feeds = store.feeds()?;
+    let mut missing = Vec::new();
+    for entry in file.read()? {
+        let known = feeds
+            .iter()
+            .find(|feed| feed.source.as_deref() == Some(&entry.url) || feed.url == entry.url);
+        match (known, &entry.title) {
+            (Some(feed), Some(title)) if feed.title != *title => store.set_title(feed.id, title)?,
+            (Some(_), _) => {}
+            (None, _) => missing.push(entry),
+        }
+    }
+    Ok(missing)
+}
+
+/// Writes what a fetch came to. The inner result is the fetch's own: how many posts are new, or
+/// why it failed.
+pub fn save_outcome(
+    store: &mut Store,
+    feed_id: i64,
+    outcome: std::result::Result<Outcome, String>,
+) -> Result<std::result::Result<usize, String>> {
+    let now = vr_core::now();
+    Ok(match outcome {
+        Ok(Outcome::Fetched(fetched)) => Ok(store.save_fetch(feed_id, &fetched, now)?),
+        Ok(Outcome::NotModified) => {
+            store.note_fetch(feed_id, None, now)?;
+            Ok(0)
+        }
+        Err(error) => {
+            store.note_fetch(feed_id, Some(&error), now)?;
+            Err(error)
+        }
+    })
+}
+
+/// Subscribes to every feed in an OPML file, without fetching, and lists them in `feeds.toml`.
+/// Returns how many are new.
+pub fn import(
+    store: &Store,
+    feeds_file: Option<&FeedsFile>,
+    file: &Path,
+) -> std::result::Result<usize, Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut added = 0;
+    for outline in opml::parse(&text)? {
+        let title = outline.title.unwrap_or_else(|| host_of(&outline.feed_url));
+        let (_, new) =
+            store.add_feed(&outline.feed_url, &title, outline.site_url.as_deref(), None)?;
+        if let Some(feeds_file) = feeds_file {
+            feeds_file.add(&outline.feed_url, None)?;
+        }
+        added += usize::from(new);
+    }
+    Ok(added)
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split('/')
+        .next()
+        .unwrap_or(rest)
+        .trim_start_matches("www.")
+        .to_string()
+}
+
+/// How long ago, in the shortest way to say it.
+fn age(now: i64, then: i64) -> String {
+    let seconds = (now - then).max(0);
+    match seconds {
+        0..3_600 => format!("{}m", (seconds / 60).max(1)),
+        3_600..86_400 => format!("{}h", seconds / 3_600),
+        86_400..2_592_000 => format!("{}d", seconds / 86_400),
+        2_592_000..31_536_000 => format!("{}mo", seconds / 2_592_000),
+        _ => format!("{}y", seconds / 31_536_000),
+    }
+}
+
+/// A day as `3 Dec 2026`, in UTC.
+fn date(at: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // Days to a civil date, after Howard Hinnant's `civil_from_days`.
+    let days = at.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
+fn open_in_browser(url: &str) -> bool {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+impl App {
+    pub fn new(store: Store, jobs: Jobs) -> Result<Self> {
+        let mut app = Self {
+            store,
+            jobs,
+            feeds: Vec::new(),
+            folds: HashMap::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            top: 0,
+            height: 0,
+            mode: Mode::Normal,
+            filter: String::new(),
+            reader: None,
+            status: String::new(),
+            pending: 0,
+            asked: 0,
+            new_posts: 0,
+            prefix: None,
+            help: false,
+            feeds_file: None,
+            syncing: HashMap::new(),
+            not_found: Vec::new(),
+            fetching: Default::default(),
+            no_article: Default::default(),
+            quit: false,
+            now: vr_core::now(),
+        };
+        app.reload()?;
+        Ok(app)
+    }
+
+    /// Keeps the subscriptions in a `feeds.toml` as well.
+    pub fn with_feeds_file(mut self, file: FeedsFile) -> Self {
+        self.feeds_file = Some(file);
+        self
+    }
+
+    /// Looks up, in the background, every feed `feeds.toml` lists that isn't subscribed to.
+    pub fn sync(&mut self) -> Result<()> {
+        let Some(file) = &self.feeds_file else {
+            return Ok(());
+        };
+        match not_subscribed(&self.store, file) {
+            Ok(missing) => {
+                self.status = match missing.len() {
+                    0 => "feeds.toml: nothing new to subscribe to".to_string(),
+                    count => format!("feeds.toml: subscribing to {count}"),
+                };
+                for entry in missing {
+                    if !self.syncing.contains_key(&entry.url) {
+                        self.jobs.find(entry.url.clone());
+                        self.syncing.insert(entry.url.clone(), entry);
+                    }
+                }
+                // A title the file gives may have changed.
+                self.reload()?;
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        Ok(())
+    }
+
+    /// Sets the time ages are counted from, for the tests.
+    pub fn set_now(&mut self, now: i64) {
+        self.now = now;
+    }
+
+    // --- The outline ---
+
+    fn under(&self) -> Option<Under> {
+        Some(match *self.rows.get(self.cursor)? {
+            Row::Feed(feed) => Under::Feed(self.feeds[feed].feed.id),
+            Row::Post(feed, post) => Under::Post(self.feeds[feed].posts[post].id),
+        })
+    }
+
+    fn fold(&self, feed: usize) -> Fold {
+        self.folds
+            .get(&self.feeds[feed].feed.id)
+            .copied()
+            .unwrap_or(Fold::Recent)
+    }
+
+    /// Reads the subscriptions and their posts again, and keeps the cursor on what it was on.
+    fn reload(&mut self) -> Result<()> {
+        let under = self.under();
+        let mut by_feed: HashMap<i64, Vec<PostHead>> = HashMap::new();
+        for head in self.store.post_heads()? {
+            by_feed.entry(head.feed_id).or_default().push(head);
+        }
+        self.feeds = self
+            .store
+            .feeds()?
+            .into_iter()
+            .map(|feed| FeedView {
+                posts: by_feed.remove(&feed.id).unwrap_or_default(),
+                feed,
+            })
+            .collect();
+        // The one that published last comes first, and those with nothing yet come last.
+        self.feeds.sort_by(|a, b| {
+            let latest = |view: &FeedView| view.posts.first().map(|post| post.published);
+            latest(b)
+                .cmp(&latest(a))
+                .then_with(|| a.feed.title.cmp(&b.feed.title))
+        });
+        self.rebuild(under);
+        Ok(())
+    }
+
+    /// Makes the outline's lines from the folds and the search, and puts the cursor on `under`,
+    /// or on the subscription of a post that's no longer shown.
+    fn rebuild(&mut self, under: Option<Under>) {
+        // A search is words, each of which must be somewhere in a subscription's title, or in
+        // it and a post's title together, whatever the case.
+        let words: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let hit = |text: &str| {
+            let text = text.to_lowercase();
+            words.iter().all(|word| text.contains(word))
+        };
+        let searching = !words.is_empty();
+
+        self.rows.clear();
+        for (index, view) in self.feeds.iter().enumerate() {
+            let fold = self
+                .folds
+                .get(&view.feed.id)
+                .copied()
+                .unwrap_or(Fold::Recent);
+            let shown: Vec<usize> = if searching && !hit(&view.feed.title) {
+                let hits: Vec<usize> = (0..view.posts.len())
+                    .filter(|&post| hit(&format!("{} {}", view.feed.title, view.posts[post].title)))
+                    .collect();
+                if hits.is_empty() {
+                    continue;
+                }
+                hits
+            } else {
+                let count = match fold {
+                    Fold::Closed => 0,
+                    Fold::Recent => RECENT.min(view.posts.len()),
+                    Fold::All => view.posts.len(),
+                };
+                (0..count).collect()
+            };
+            self.rows.push(Row::Feed(index));
+            self.rows
+                .extend(shown.into_iter().map(|post| Row::Post(index, post)));
+        }
+
+        let find = |rows: &[Row], feeds: &[FeedView], wanted: Under| {
+            rows.iter().position(|&row| match (row, wanted) {
+                (Row::Feed(feed), Under::Feed(id)) => feeds[feed].feed.id == id,
+                (Row::Post(feed, post), Under::Post(id)) => feeds[feed].posts[post].id == id,
+                _ => false,
+            })
+        };
+        let found = under.and_then(|under| {
+            find(&self.rows, &self.feeds, under).or_else(|| {
+                let Under::Post(id) = under else { return None };
+                let feed = self
+                    .feeds
+                    .iter()
+                    .find(|view| view.posts.iter().any(|p| p.id == id))?;
+                find(&self.rows, &self.feeds, Under::Feed(feed.feed.id))
+            })
+        });
+        self.cursor = found
+            .unwrap_or(self.cursor)
+            .min(self.rows.len().saturating_sub(1));
+    }
+
+    fn move_to(&mut self, row: usize) {
+        self.cursor = row.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn move_by(&mut self, by: isize) {
+        self.move_to(self.cursor.saturating_add_signed(by));
+    }
+
+    /// To the next subscription's line, or the previous one's.
+    fn move_feed(&mut self, forward: bool) {
+        let is_feed = |row: &Row| matches!(row, Row::Feed(_));
+        let target = if forward {
+            self.rows
+                .iter()
+                .skip(self.cursor + 1)
+                .position(is_feed)
+                .map(|at| self.cursor + 1 + at)
+        } else {
+            self.rows[..self.cursor].iter().rposition(is_feed)
+        };
+        if let Some(target) = target {
+            self.cursor = target;
+        }
+    }
+
+    fn feed_under(&self) -> Option<usize> {
+        self.rows.get(self.cursor).map(|&row| match row {
+            Row::Feed(feed) | Row::Post(feed, _) => feed,
+        })
+    }
+
+    fn set_fold(&mut self, fold: Fold) {
+        if let Some(feed) = self.feed_under() {
+            let id = self.feeds[feed].feed.id;
+            self.folds.insert(id, fold);
+            // Closing a fold from one of its posts leaves the cursor on the subscription.
+            self.rebuild(self.under().or(Some(Under::Feed(id))));
+        }
+    }
+
+    fn set_every_fold(&mut self, fold: Fold) {
+        let under = self.under();
+        self.folds = self.feeds.iter().map(|view| (view.feed.id, fold)).collect();
+        self.rebuild(under);
+    }
+
+    // --- Fetching ---
+
+    /// Fetches every subscription, in the background.
+    pub fn refresh(&mut self) {
+        let feeds: Vec<Feed> = self.feeds.iter().map(|view| view.feed.clone()).collect();
+        if feeds.is_empty() || self.pending > 0 {
+            return;
+        }
+        self.pending = feeds.len();
+        self.asked = feeds.len();
+        self.new_posts = 0;
+        self.jobs.refresh(feeds);
+    }
+
+    /// Takes in the fetches that have finished. True when something changed on screen.
+    pub fn tick(&mut self) -> Result<bool> {
+        let mut changed = false;
+        while let Ok(done) = self.jobs.done.try_recv() {
+            changed = true;
+            match done {
+                Done::Fetched { feed_id, outcome } => {
+                    if let Ok(new) = save_outcome(&mut self.store, feed_id, outcome)? {
+                        self.new_posts += new;
+                    }
+                    self.pending = self.pending.saturating_sub(1);
+                    if self.pending == 0 {
+                        self.status = match self.new_posts {
+                            0 => "nothing new".to_string(),
+                            1 => "1 new post".to_string(),
+                            new => format!("{new} new posts"),
+                        };
+                    }
+                }
+                Done::Article { post_id, result } => {
+                    self.fetching.remove(&post_id);
+                    let reading = self.reader.as_mut().filter(|r| r.post.head.id == post_id);
+                    match result {
+                        Ok(html) => {
+                            self.store.set_full(post_id, &html)?;
+                            if let Some(reader) = reading {
+                                reader.post.full_html = Some(html);
+                                reader.show(true);
+                                self.status = "the full text, from the post's page".to_string();
+                            }
+                        }
+                        Err(error) => {
+                            self.no_article.insert(post_id);
+                            if reading.is_some() {
+                                self.status = error;
+                            }
+                        }
+                    }
+                }
+                Done::Found { input, result } => {
+                    let entry = self.syncing.remove(&input);
+                    match result {
+                        Ok((url, fetched)) => {
+                            let (id, title, _) =
+                                subscribe(&mut self.store, &url, &fetched, entry.as_ref())?;
+                            self.status = format!("subscribed to {title}");
+                            // One of several from the file leaves the cursor where it is. One
+                            // asked for here goes into the file, and the cursor goes to it.
+                            if entry.is_none() {
+                                if let Some(Err(error)) =
+                                    self.feeds_file.as_ref().map(|file| file.add(&url, None))
+                                {
+                                    self.status = error.to_string();
+                                }
+                                self.filter.clear();
+                                self.folds.insert(id, Fold::Recent);
+                                self.reload()?;
+                                self.rebuild(Some(Under::Feed(id)));
+                            }
+                        }
+                        Err(_) if entry.is_some() => self.not_found.push(input),
+                        Err(error) => self.status = format!("{input}: {error}"),
+                    }
+                    // A later success mustn't hide the entries that failed.
+                    if entry.is_some() && self.syncing.is_empty() && !self.not_found.is_empty() {
+                        let failed = std::mem::take(&mut self.not_found);
+                        self.status =
+                            format!("feeds.toml: no feed found for {}", failed.join(", "));
+                    }
+                }
+            }
+        }
+        if changed {
+            self.now = vr_core::now();
+            self.reload()?;
+        }
+        Ok(changed)
+    }
+
+    // --- The reader ---
+
+    fn open_post(&mut self, id: i64) -> Result<()> {
+        self.close_reader()?;
+        let Some(post) = self.store.post(id)? else {
+            return Ok(());
+        };
+        self.store.set_read(id, true)?;
+        let mut feed_title = String::new();
+        for view in &mut self.feeds {
+            if let Some(head) = view.posts.iter_mut().find(|head| head.id == id) {
+                head.read = true;
+                feed_title = view.feed.title.clone();
+            }
+        }
+        let full = post.full_html.is_some();
+        let html = post.full_html.as_deref().unwrap_or(&post.html);
+        let doc = doc::parse(html, post.head.url.as_deref());
+        // A feed of summaries: the article is on the post's page.
+        let summary = !full
+            && !self.no_article.contains(&id)
+            && self.store.longest_text(post.head.feed_id)? < SUMMARY_FEED;
+        self.reader = Some(Reader {
+            post,
+            feed_title,
+            doc,
+            full,
+            lines: Vec::new(),
+            width: 0,
+            top: 0,
+            height: 0,
+        });
+        if summary {
+            self.fetch_full();
+        }
+        Ok(())
+    }
+
+    /// Fetches the article from the page of the post being read, in the background.
+    fn fetch_full(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let id = reader.post.head.id;
+        match &reader.post.head.url {
+            Some(url) => {
+                if self.fetching.insert(id) {
+                    self.jobs.article(id, url.clone());
+                }
+                self.status = "fetching the full text".to_string();
+            }
+            None => self.status = "the post has no page to fetch".to_string(),
+        }
+    }
+
+    /// Leaves the post, remembering how far down it was read, and puts the outline's cursor on it.
+    fn close_reader(&mut self) -> Result<()> {
+        let Some(reader) = self.reader.take() else {
+            return Ok(());
+        };
+        let id = reader.post.head.id;
+        if reader.width > 0 {
+            self.store.set_position(id, reader.position())?;
+        }
+        self.rebuild(Some(Under::Post(id)));
+        Ok(())
+    }
+
+    /// The post after this one in its subscription's list, or the one before.
+    fn open_neighbour(&mut self, forward: bool) -> Result<()> {
+        let Some(reader) = &self.reader else {
+            return Ok(());
+        };
+        let id = reader.post.head.id;
+        let neighbour = self.feeds.iter().find_map(|view| {
+            let at = view.posts.iter().position(|head| head.id == id)?;
+            let next = if forward {
+                at.checked_add(1)?
+            } else {
+                at.checked_sub(1)?
+            };
+            view.posts.get(next).map(|head| head.id)
+        });
+        match neighbour {
+            Some(next) => self.open_post(next),
+            None => {
+                self.status = if forward {
+                    "the oldest post"
+                } else {
+                    "the newest post"
+                }
+                .to_string();
+                Ok(())
+            }
+        }
+    }
+
+    /// Saves what quitting would lose.
+    pub fn leave(&mut self) -> Result<()> {
+        self.close_reader()
+    }
+
+    // --- Keys ---
+
+    pub fn key(&mut self, key: KeyEvent) -> Result<()> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The kitty protocol can send a shifted key as the plain one with Shift held, which is
+        // taken as its shifted character on a US layout, as vimtracker takes it.
+        let code = match key.code {
+            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                KeyCode::Char(match c {
+                    '/' => '?',
+                    ';' => ':',
+                    '[' => '{',
+                    ']' => '}',
+                    other => other.to_ascii_uppercase(),
+                })
+            }
+            code => code,
+        };
+        if control && code == KeyCode::Char('c') {
+            self.quit = true;
+            return Ok(());
+        }
+        if self.help {
+            self.help = false;
+            return Ok(());
+        }
+        if self.mode != Mode::Normal {
+            return self.key_in_prompt(code);
+        }
+        self.status.clear();
+        let prefix = self.prefix.take();
+        match code {
+            KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+            KeyCode::Char('?') => self.help = true,
+            _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
+            _ => self.key_in_outline(code, control, prefix)?,
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::match_same_arms,
+        reason = "a prefix's stray second key is dropped before the plain keys are tried"
+    )]
+    fn key_in_outline(&mut self, code: KeyCode, control: bool, prefix: Option<char>) -> Result<()> {
+        let half = (self.height / 2).max(1) as isize;
+        match (prefix, code) {
+            (Some('g'), KeyCode::Char('g')) => self.move_to(0),
+            (Some('z'), KeyCode::Char('a')) => {
+                let fold = self.feed_under().map(|feed| self.fold(feed));
+                self.set_fold(if fold == Some(Fold::Closed) {
+                    Fold::Recent
+                } else {
+                    Fold::Closed
+                });
+            }
+            (Some('z'), KeyCode::Char('o')) => self.set_fold(Fold::Recent),
+            (Some('z'), KeyCode::Char('c')) => self.set_fold(Fold::Closed),
+            (Some('z'), KeyCode::Char('O')) => self.set_fold(Fold::All),
+            (Some('z'), KeyCode::Char('M')) => self.set_every_fold(Fold::Closed),
+            (Some('z'), KeyCode::Char('R')) => self.set_every_fold(Fold::Recent),
+            (Some(_), _) => {}
+            (None, KeyCode::Char('d')) if control => self.move_by(half),
+            (None, KeyCode::Char('u')) if control => self.move_by(-half),
+            (None, KeyCode::Char('f')) if control => self.move_by(half * 2),
+            (None, KeyCode::Char('b')) if control => self.move_by(-half * 2),
+            (None, _) if control => {}
+            (None, KeyCode::Char(c @ ('g' | 'z'))) => self.prefix = Some(c),
+            (None, KeyCode::Char('j') | KeyCode::Down) => self.move_by(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => self.move_by(-1),
+            (None, KeyCode::Char('J' | '}')) => self.move_feed(true),
+            (None, KeyCode::Char('K' | '{')) => self.move_feed(false),
+            (None, KeyCode::Char('G')) => self.move_to(usize::MAX),
+            (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
+                match self.rows.get(self.cursor) {
+                    Some(&Row::Post(feed, post)) => {
+                        let id = self.feeds[feed].posts[post].id;
+                        self.open_post(id)?;
+                    }
+                    Some(&Row::Feed(feed)) => {
+                        let all = self.fold(feed) == Fold::All;
+                        self.set_fold(if all { Fold::Recent } else { Fold::All });
+                    }
+                    None => {}
+                }
+            }
+            (None, KeyCode::Char('h') | KeyCode::Left) => match self.rows.get(self.cursor) {
+                Some(&Row::Post(feed, _)) => {
+                    let id = self.feeds[feed].feed.id;
+                    self.rebuild(Some(Under::Feed(id)));
+                }
+                Some(Row::Feed(_)) => self.set_fold(Fold::Closed),
+                None => {}
+            },
+            (None, KeyCode::Char('o')) => {
+                let url = self.rows.get(self.cursor).and_then(|&row| match row {
+                    Row::Feed(feed) => self.feeds[feed].feed.site_url.clone(),
+                    Row::Post(feed, post) => self.feeds[feed].posts[post].url.clone(),
+                });
+                self.browse(url);
+            }
+            (None, KeyCode::Char('m')) => {
+                if let Some(&Row::Post(feed, post)) = self.rows.get(self.cursor) {
+                    let head = &mut self.feeds[feed].posts[post];
+                    head.read = !head.read;
+                    self.store.set_read(head.id, head.read)?;
+                    self.move_by(1);
+                }
+            }
+            (None, KeyCode::Char('r')) => self.refresh(),
+            (None, KeyCode::Char('/')) => {
+                self.filter.clear();
+                self.mode = Mode::Search;
+            }
+            (None, KeyCode::Esc) if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.rebuild(self.under());
+            }
+            (None, KeyCode::Char('q')) => self.quit = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::match_same_arms,
+        reason = "a prefix's stray second key is dropped before the plain keys are tried"
+    )]
+    fn key_in_reader(&mut self, code: KeyCode, control: bool, prefix: Option<char>) -> Result<()> {
+        let Some(reader) = &mut self.reader else {
+            return Ok(());
+        };
+        let page = reader.height.max(2) as isize;
+        match (prefix, code) {
+            (Some('g'), KeyCode::Char('g')) => reader.top = 0,
+            (Some(_), _) => {}
+            (None, KeyCode::Char('d')) if control => reader.scroll(page / 2),
+            (None, KeyCode::Char('u')) if control => reader.scroll(-page / 2),
+            (None, KeyCode::Char('f')) if control => reader.scroll(page - 1),
+            (None, KeyCode::Char('b')) if control => reader.scroll(1 - page),
+            (None, _) if control => {}
+            (None, KeyCode::Char('g')) => self.prefix = Some('g'),
+            (None, KeyCode::Char('j') | KeyCode::Down) => reader.scroll(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => reader.scroll(-1),
+            (None, KeyCode::Char(' ') | KeyCode::PageDown) => reader.scroll(page - 1),
+            (None, KeyCode::PageUp) => reader.scroll(1 - page),
+            (None, KeyCode::Char('G')) => reader.scroll(isize::MAX / 2),
+            (None, KeyCode::Char(']')) => self.open_neighbour(true)?,
+            (None, KeyCode::Char('[')) => self.open_neighbour(false)?,
+            (None, KeyCode::Char('f')) => {
+                if reader.full {
+                    reader.show(false);
+                    self.status = "the feed's text".to_string();
+                } else if reader.post.full_html.is_some() {
+                    reader.show(true);
+                    self.status = "the full text, from the post's page".to_string();
+                } else {
+                    self.fetch_full();
+                }
+            }
+            (None, KeyCode::Char('o')) => {
+                let url = reader.post.head.url.clone();
+                self.browse(url);
+            }
+            (None, KeyCode::Char('m')) => {
+                // Not read after all: back to the outline with the post as it was.
+                let id = reader.post.head.id;
+                self.store.set_read(id, false)?;
+                for view in &mut self.feeds {
+                    view.posts
+                        .iter_mut()
+                        .filter(|head| head.id == id)
+                        .for_each(|h| h.read = false);
+                }
+                self.close_reader()?;
+            }
+            (
+                None,
+                KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
+            ) => {
+                self.close_reader()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn browse(&mut self, url: Option<String>) {
+        self.status = match url {
+            Some(url) if open_in_browser(&url) => format!("opened {url}"),
+            Some(url) => format!("couldn't open {url}"),
+            None => "no address to open".to_string(),
+        };
+    }
+
+    fn key_in_prompt(&mut self, code: KeyCode) -> Result<()> {
+        match (&mut self.mode, code) {
+            (Mode::Search, KeyCode::Esc) => {
+                self.filter.clear();
+                self.mode = Mode::Normal;
+            }
+            (Mode::Search, KeyCode::Enter) | (Mode::Command(_), KeyCode::Esc) => {
+                self.mode = Mode::Normal;
+            }
+            (Mode::Search, KeyCode::Backspace) => {
+                if self.filter.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            (Mode::Search, KeyCode::Char(c)) => self.filter.push(c),
+            (Mode::Command(line), KeyCode::Enter) => {
+                let line = std::mem::take(line);
+                self.mode = Mode::Normal;
+                return self.command(line.trim());
+            }
+            (Mode::Command(line), KeyCode::Backspace) => {
+                if line.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            (Mode::Command(line), KeyCode::Char(c)) => line.push(c),
+            _ => return Ok(()),
+        }
+        // The outline follows the search as it's typed, from its top.
+        if self.reader.is_none()
+            && matches!(code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc)
+        {
+            self.rebuild(None);
+            if self.mode == Mode::Search {
+                self.cursor = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, line: &str) -> Result<()> {
+        let (name, argument) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let argument = argument.trim();
+        match name {
+            "" => {}
+            "q" | "quit" => self.quit = true,
+            "r" | "refresh" => self.refresh(),
+            "sync" if self.feeds_file.is_none() => self.status = "no feeds.toml".to_string(),
+            "sync" => self.sync()?,
+            "add" if argument.is_empty() => self.status = "add what? :add <address>".to_string(),
+            "add" => {
+                self.status = format!("looking for a feed at {argument}");
+                self.jobs.find(argument.to_string());
+            }
+            "import" => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let file = argument
+                    .strip_prefix("~/")
+                    .map_or_else(|| argument.to_string(), |rest| format!("{home}/{rest}"));
+                match import(&self.store, self.feeds_file.as_ref(), Path::new(&file)) {
+                    Ok(added) => {
+                        self.reload()?;
+                        self.refresh();
+                        self.status = format!("{added} new subscriptions");
+                    }
+                    Err(error) => self.status = error.to_string(),
+                }
+            }
+            "unsubscribe" => match self.feed_under() {
+                Some(feed) => {
+                    self.close_reader()?;
+                    let feed = self.feeds[feed].feed.clone();
+                    self.status = format!("unsubscribed from {}", feed.title);
+                    self.store.remove_feed(feed.id)?;
+                    // Out of the file too, or the next start would subscribe to it again.
+                    let listed = [Some(feed.url.as_str()), feed.source.as_deref()];
+                    let listed: Vec<&str> = listed.into_iter().flatten().collect();
+                    if let Some(Err(error)) =
+                        self.feeds_file.as_ref().map(|file| file.remove(&listed))
+                    {
+                        self.status = error.to_string();
+                    }
+                    self.reload()?;
+                }
+                None => self.status = "no subscription under the cursor".to_string(),
+            },
+            other => self.status = format!("not a command: {other}"),
+        }
+        Ok(())
+    }
+
+    // --- Drawing ---
+
+    pub fn draw(&mut self, frame: &mut Frame) {
+        frame.render_widget(Block::new().style(theme::base()), frame.area());
+        let [body, bottom] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        if self.reader.is_some() {
+            self.draw_reader(frame, body);
+        } else {
+            self.draw_outline(frame, body);
+        }
+        self.draw_bottom(frame, bottom);
+        if self.help {
+            draw_help(frame, body);
+        }
+    }
+
+    fn draw_outline(&mut self, frame: &mut Frame, area: Rect) {
+        self.height = area.height as usize;
+        if self.feeds.is_empty() {
+            let lines = vec![
+                Line::from(Span::styled("No subscriptions yet.", theme::bold())),
+                Line::raw(""),
+                Line::raw(":add <address>     a site or its feed"),
+                Line::raw(":import <file>     an OPML file from another reader"),
+            ];
+            let area = area.inner(ratatui::layout::Margin::new(2, 1));
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+        // Keep the cursor inside the window, a few lines from its edge when there's room.
+        let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
+        self.top = self.top.min(self.cursor.saturating_sub(off));
+        let lowest = (self.cursor + off + 1).min(self.rows.len());
+        self.top = self.top.max(lowest.saturating_sub(self.height));
+
+        let width = area.width.saturating_sub(2).min(OUTLINE_WIDTH) as usize;
+        let lines: Vec<Line> = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(self.top)
+            .take(self.height)
+            .map(|(index, &row)| {
+                let mut line = self.row_line(row, width);
+                if index == self.cursor {
+                    line = line.patch_style(theme::cursor());
+                }
+                line
+            })
+            .collect();
+        let area = Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn row_line(&self, row: Row, width: usize) -> Line<'static> {
+        match row {
+            Row::Feed(feed) => {
+                let view = &self.feeds[feed];
+                let mark = if self.fold(feed) == Fold::Closed {
+                    "▸ "
+                } else {
+                    "▾ "
+                };
+                let (when, when_style) = match (&view.feed.last_error, view.posts.first()) {
+                    (Some(_), _) => ("fetch failed".to_string(), Style::new().fg(theme::WARN)),
+                    (None, Some(post)) => (age(self.now, post.published), theme::faint()),
+                    (None, None) => ("—".to_string(), theme::faint()),
+                };
+                let room = width.saturating_sub(2 + when.width() + 1);
+                Line::from(vec![
+                    Span::styled(mark, theme::faint()),
+                    Span::styled(fit(&view.feed.title, room), theme::feed()),
+                    Span::styled(format!(" {when}"), when_style),
+                ])
+            }
+            Row::Post(feed, post) => {
+                let head = &self.feeds[feed].posts[post];
+                let when = age(self.now, head.published);
+                let room = width.saturating_sub(4 + when.width() + 1);
+                let style = if head.read {
+                    theme::read()
+                } else {
+                    Style::new()
+                };
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(fit(&head.title, room), style),
+                    Span::styled(format!(" {when}"), theme::faint()),
+                ])
+            }
+        }
+    }
+
+    fn draw_reader(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let width = area.width.saturating_sub(4).min(TEXT_WIDTH);
+        reader.height = area.height as usize;
+        reader.lay_out(width as usize);
+        reader.scroll(0);
+        let column = Rect {
+            x: area.x + (area.width - width) / 2,
+            width,
+            ..area
+        };
+        let lines: Vec<Line> = reader
+            .lines
+            .iter()
+            .skip(reader.top)
+            .take(reader.height)
+            .cloned()
+            .collect();
+        frame.render_widget(Paragraph::new(lines), column);
+    }
+
+    fn draw_bottom(&self, frame: &mut Frame, area: Rect) {
+        let (left, cursor) = match &self.mode {
+            Mode::Command(line) => (format!(":{line}"), true),
+            Mode::Search => (format!("/{}", self.filter), true),
+            Mode::Normal if !self.status.is_empty() => (self.status.clone(), false),
+            Mode::Normal => match &self.reader {
+                Some(reader) => (
+                    format!("{} — {}", reader.feed_title, reader.post.head.title),
+                    false,
+                ),
+                None if !self.filter.is_empty() => (format!("/{}", self.filter), false),
+                None => (String::new(), false),
+            },
+        };
+        let right = match &self.reader {
+            _ if self.pending > 0 => {
+                format!("fetching {}/{}", self.asked - self.pending, self.asked)
+            }
+            Some(reader) => format!("{}%", (reader.progress() * 100.0).round() as u32),
+            None => "? help".to_string(),
+        };
+        let room = (area.width as usize).saturating_sub(right.width() + 3);
+        let style = if cursor { Style::new() } else { theme::faint() };
+        let line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(fit(&left, room), style),
+            Span::styled(format!(" {right} "), theme::faint()),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        if cursor {
+            let x = area.x + 1 + (left.width() as u16).min(room as u16);
+            frame.set_cursor_position(Position::new(x, area.y));
+        }
+    }
+}
+
+impl Reader {
+    /// Wraps the post for a width, if it isn't already, keeping the place: the one it was left
+    /// at last time on the first drawing, and the one on screen after that.
+    fn lay_out(&mut self, width: usize) {
+        if self.width == width {
+            return;
+        }
+        let place = if self.width == 0 {
+            self.post.position
+        } else {
+            self.position()
+        };
+        let title = Inline {
+            text: self.post.head.title.clone(),
+            style: Default::default(),
+            link: None,
+        };
+        let mut lines: Vec<Line<'static>> = wrap(&[title], width, theme::heading())
+            .into_iter()
+            .map(Line::from)
+            .collect();
+        let mut about = vec![self.feed_title.clone()];
+        about.extend(
+            self.post
+                .author
+                .clone()
+                .filter(|author| *author != self.feed_title),
+        );
+        about.push(date(self.post.head.published));
+        let about = Inline {
+            text: about.join(" · "),
+            style: Default::default(),
+            link: None,
+        };
+        lines.extend(
+            wrap(&[about], width, theme::faint())
+                .into_iter()
+                .map(Line::from),
+        );
+        lines.push(Line::raw(""));
+        if self.doc.blocks.is_empty() {
+            lines.push(Line::styled(
+                "The feed has no text for this post. o opens it in the browser.",
+                theme::faint(),
+            ));
+        }
+        lines.extend(lay_out(&self.doc, width));
+        self.lines = lines;
+        self.width = width;
+        self.top = (place * self.lines.len() as f64).round() as usize;
+    }
+
+    /// Shows the article from the post's page, or the feed's text, from its top.
+    fn show(&mut self, full: bool) {
+        let html = match &self.post.full_html {
+            Some(html) if full => html,
+            _ => &self.post.html,
+        };
+        self.doc = doc::parse(html, self.post.head.url.as_deref());
+        self.full = full && self.post.full_html.is_some();
+        // The place in one text says nothing of the place in the other.
+        self.post.position = 0.0;
+        self.width = 0;
+        self.top = 0;
+    }
+
+    fn last_top(&self) -> usize {
+        self.lines.len().saturating_sub(self.height.max(1))
+    }
+
+    fn scroll(&mut self, by: isize) {
+        self.top = self.top.saturating_add_signed(by).min(self.last_top());
+    }
+
+    /// How far down the window's top is, to come back to. A post read to its end starts again
+    /// from the top.
+    fn position(&self) -> f64 {
+        if self.lines.is_empty() || self.top >= self.last_top() {
+            return 0.0;
+        }
+        self.top as f64 / self.lines.len() as f64
+    }
+
+    /// How much of the post is above the window's bottom.
+    fn progress(&self) -> f64 {
+        if self.lines.is_empty() {
+            return 1.0;
+        }
+        ((self.top + self.height) as f64 / self.lines.len() as f64).min(1.0)
+    }
+}
+
+fn draw_help(frame: &mut Frame, area: Rect) {
+    let keys = HELP.iter().map(|(keys, _)| keys.width()).max().unwrap_or(0);
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|(key, what)| {
+            Line::from(vec![
+                Span::styled(format!(" {key:keys$}  "), Style::new().fg(theme::ACCENT)),
+                Span::raw(format!("{what} ")),
+            ])
+        })
+        .collect();
+    let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let window = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, window);
+    let frame_style = Style::new().fg(theme::TEXT).bg(theme::MANTLE);
+    let block = Block::bordered().title(" keys ").style(frame_style);
+    frame.render_widget(Paragraph::new(lines).block(block), window);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use vr_core::fetch::NewPost;
+
+    use super::*;
+
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 1_700_000_000;
+
+    fn post(guid: &str, title: &str, days_ago: i64, html: &str) -> NewPost {
+        NewPost {
+            guid: guid.into(),
+            url: Some(format!("https://example.com/{guid}")),
+            title: title.into(),
+            author: None,
+            published: Some(NOW - days_ago * DAY),
+            html: html.into(),
+        }
+    }
+
+    /// Two subscriptions: Quiet with one post from yesterday, Busy with five older ones.
+    fn app() -> App {
+        let mut store = Store::in_memory().unwrap();
+        let busy = Fetched {
+            title: Some("Busy".into()),
+            posts: (1..=5)
+                .map(|n| post(&format!("b{n}"), &format!("Busy {n}"), n + 2, "<p>x</p>"))
+                .collect(),
+            ..Default::default()
+        };
+        let long: String = (0..200).map(|n| format!("<p>Paragraph {n}</p>")).collect();
+        let quiet = Fetched {
+            title: Some("Quiet".into()),
+            posts: vec![post("q1", "Quiet thoughts", 1, &long)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://busy.example/feed", &busy, None).unwrap();
+        let entry = Entry {
+            url: "quiet.example".into(),
+            title: None,
+        };
+        subscribe(
+            &mut store,
+            "https://quiet.example/feed",
+            &quiet,
+            Some(&entry),
+        )
+        .unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        app.set_now(NOW);
+        app
+    }
+
+    fn screen(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn keys(app: &mut App, text: &str) {
+        for character in text.chars() {
+            let code = match character {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                other => KeyCode::Char(other),
+            };
+            app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_outline_is_newest_blog_first_with_its_latest_posts() {
+        let mut app = app();
+        let screen = screen(&mut app);
+        assert_eq!(
+            &screen[..6],
+            [
+                " ▾ Quiet                             1d",
+                "     Quiet thoughts                  1d",
+                " ▾ Busy                              3d",
+                "     Busy 1                          3d",
+                "     Busy 2                          4d",
+                "     Busy 3                          5d",
+            ]
+        );
+        assert_eq!(screen[6], "");
+    }
+
+    #[test]
+    fn folds() {
+        let mut app = app();
+        keys(&mut app, "Jl");
+        assert_eq!(
+            app.rows.len(),
+            2 + 1 + 5,
+            "l on a subscription shows all its posts"
+        );
+        keys(&mut app, "jjzc");
+        assert_eq!(app.rows, [Row::Feed(0), Row::Post(0, 0), Row::Feed(1)]);
+        assert_eq!(
+            app.cursor, 2,
+            "closing from a post leaves the cursor on its subscription"
+        );
+        keys(&mut app, "zM");
+        assert_eq!(app.rows, [Row::Feed(0), Row::Feed(1)]);
+        assert_eq!(app.cursor, 1);
+        keys(&mut app, "zRgg");
+        assert_eq!((app.rows.len(), app.cursor), (6, 0));
+        keys(&mut app, "G");
+        assert_eq!(app.cursor, 5);
+    }
+
+    #[test]
+    fn search_narrows_the_outline_to_what_matches() {
+        let mut app = app();
+        keys(&mut app, "/busy 5\n");
+        assert_eq!(app.rows, [Row::Feed(1), Row::Post(1, 4)]);
+        keys(&mut app, "\x1b");
+        assert_eq!(app.rows.len(), 6);
+        keys(&mut app, "/QUIE\n");
+        assert_eq!(app.rows, [Row::Feed(0), Row::Post(0, 0)]);
+        keys(&mut app, "/bsy\n");
+        assert!(
+            app.rows.is_empty(),
+            "letters scattered through a title don't match"
+        );
+    }
+
+    #[test]
+    fn reading_dims_the_post_and_remembers_the_place() {
+        let mut app = app();
+        keys(&mut app, "jl");
+        let first = screen(&mut app);
+        assert_eq!(first[0].trim(), "Quiet thoughts");
+        assert!(first[1].contains("Quiet · "), "{first:?}");
+        assert_eq!(first[3].trim(), "Paragraph 0");
+        keys(&mut app, " jq");
+        assert!(app.reader.is_none());
+        let id = app.feeds[0].posts[0].id;
+        assert!(app.feeds[0].posts[0].read);
+        assert_eq!(app.cursor, 1);
+        assert!(app.store.post(id).unwrap().unwrap().position > 0.0);
+
+        keys(&mut app, "l");
+        let again = screen(&mut app);
+        assert_eq!(
+            again[0].trim(),
+            "Paragraph 4",
+            "back where it was left: {again:?}"
+        );
+        keys(&mut app, "m");
+        assert!(
+            !app.feeds[0].posts[0].read,
+            "m in a post marks it not read and leaves"
+        );
+    }
+
+    #[test]
+    fn the_next_post_in_the_blog() {
+        let mut app = app();
+        keys(&mut app, "Jjl]");
+        assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Busy 2");
+        keys(&mut app, "[[");
+        assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Busy 1");
+        assert_eq!(app.status, "the newest post");
+        keys(&mut app, "q");
+        assert_eq!(app.rows[app.cursor], Row::Post(1, 0));
+    }
+
+    #[test]
+    fn unsubscribing_and_unknown_commands() {
+        let mut app = app();
+        keys(&mut app, ":nonsense\n");
+        assert_eq!(app.status, "not a command: nonsense");
+        keys(&mut app, ":unsubscribe\n");
+        assert_eq!(app.status, "unsubscribed from Quiet");
+        assert_eq!(app.feeds.len(), 1);
+        keys(&mut app, ":q\n");
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn feeds_toml_follows_the_subscriptions() {
+        let folder = std::env::temp_dir().join(format!("vimreader-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let file = FeedsFile::new(folder.join("feeds.toml"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = "# mine\n\n[[feed]]\nurl = \"quiet.example\"\ntitle = \"Hush\"\n\n[[feed]]\nurl = \"https://busy.example/feed\"\n";
+        std::fs::write(file.path(), text).unwrap();
+
+        let mut app = app().with_feeds_file(file.clone());
+        // Both are subscribed to already, one by its site's address and one by its feed's.
+        assert!(not_subscribed(&app.store, &file).unwrap().is_empty());
+        app.sync().unwrap();
+        assert_eq!(app.status, "feeds.toml: nothing new to subscribe to");
+        assert_eq!(
+            app.feeds[0].feed.title, "Hush",
+            "the file's title is the one shown"
+        );
+
+        keys(&mut app, ":unsubscribe\n");
+        assert_eq!(app.status, "unsubscribed from Hush");
+        let left = std::fs::read_to_string(file.path()).unwrap();
+        assert_eq!(
+            left,
+            "# mine\n\n[[feed]]\nurl = \"https://busy.example/feed\"\n"
+        );
+
+        std::fs::write(
+            file.path(),
+            format!("{left}\n[[feed]]\nurl = \"new.example\"\n"),
+        )
+        .unwrap();
+        let missing = not_subscribed(&app.store, &file).unwrap();
+        assert_eq!(
+            missing,
+            [Entry {
+                url: "new.example".into(),
+                title: None
+            }]
+        );
+    }
+
+    #[test]
+    fn a_post_from_a_feed_of_summaries_takes_its_article_from_its_page() {
+        let mut store = Store::in_memory().unwrap();
+        let fetched = Fetched {
+            title: Some("Teasers".into()),
+            posts: vec![post("t1", "A teaser", 1, "<p>Only a summary.</p>")],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://teasers.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        keys(&mut app, "jl");
+        let id = app.feeds[0].posts[0].id;
+        assert!(
+            app.fetching.contains(&id),
+            "its page is asked for on opening"
+        );
+        assert_eq!(app.status, "fetching the full text");
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|line| line.contains("Only a summary."))
+        );
+
+        // The page comes back, as the fetching thread would send it.
+        let article = "<p>The whole article.</p>".to_string();
+        app.jobs
+            .done_sender()
+            .send(Done::Article {
+                post_id: id,
+                result: Ok(article),
+            })
+            .unwrap();
+        while app.fetching.contains(&id) {
+            app.tick().unwrap();
+        }
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|line| line.contains("The whole article."))
+        );
+        keys(&mut app, "f");
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|line| line.contains("Only a summary."))
+        );
+        keys(&mut app, "fq");
+        assert!(
+            app.store.post(id).unwrap().unwrap().full_html.is_some(),
+            "kept for next time"
+        );
+        keys(&mut app, "l");
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|line| line.contains("The whole article."))
+        );
+    }
+
+    #[test]
+    fn ages_and_dates() {
+        assert_eq!(age(NOW, NOW - 30), "1m");
+        assert_eq!(age(NOW, NOW - 7_200), "2h");
+        assert_eq!(age(NOW, NOW - 40 * DAY), "1mo");
+        assert_eq!(age(NOW, NOW - 800 * DAY), "2y");
+        assert_eq!(date(0), "1 Jan 1970");
+        assert_eq!(date(1_796_083_200), "1 Dec 2026");
+        assert_eq!(date(951_782_400), "29 Feb 2000");
+    }
+}

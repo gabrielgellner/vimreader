@@ -1,0 +1,25 @@
+[package]
+name = "vr-tui"
+description = "A feed reader for the terminal with Vim's keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+ratatui = "0.30.2"
+thiserror = "2.0.27"
+unicode-width = "0.2.3"
+vr-core.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vimreader"
+path = "src/main.rs"
