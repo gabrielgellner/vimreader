@@ -27,6 +27,13 @@ pub enum Done {
         input: String,
         result: Result<(String, Fetched), String>,
     },
+    /// A feed was fetched to look through, with nothing subscribed to.
+    Browsed {
+        /// What to call it, when the asker has a name for it.
+        title: Option<String>,
+        input: String,
+        result: Result<(String, Fetched), String>,
+    },
     /// A post's own page was fetched for its article, as HTML.
     Article {
         post_id: i64,
@@ -186,6 +193,19 @@ impl Jobs {
         thread::spawn(move || {
             let result = client.article(&url).map_err(|e| e.to_string());
             let _ = sender.send(Done::Article { post_id, result });
+        });
+    }
+
+    /// Fetches the feed at an address to look through. One [`Done::Browsed`] comes back.
+    pub fn browse(&self, title: Option<String>, input: String) {
+        let (client, sender) = (self.client.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let result = client.find(&input).map_err(|e| e.to_string());
+            let _ = sender.send(Done::Browsed {
+                title,
+                input,
+                result,
+            });
         });
     }
 

@@ -4,7 +4,7 @@
 //! posts folded under it. There are no unread counts. A post that has been read dims and stays
 //! where it is. Opening a post puts the reader over the outline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use ratatui::Frame;
@@ -16,10 +16,10 @@ use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 use vr_core::dict::{self, Kind, Part};
 use vr_core::doc::{self, Doc, Inline};
-use vr_core::fetch::{Fetched, Outcome};
+use vr_core::fetch::{Fetched, NewPost, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
-use vr_core::subs::{Entry, FeedsFile};
+use vr_core::subs::{Entry, FeedsFile, Source};
 
 use crate::graphics;
 use crate::jobs::{Done, Jobs};
@@ -56,6 +56,10 @@ const HELP: &[(&str, &str)] = &[
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
+    (
+        ":browse hn",
+        "look through Hacker News, another source, or any site: nothing is subscribed",
+    ),
     (
         "C-o C-i",
         "back to where the cursor was before gg, G or a line's number; forward",
@@ -204,6 +208,8 @@ pub struct App {
     jump: Option<Jump>,
     /// What `:search` found in every post, as a list over the outline.
     results: Option<Results>,
+    /// A source's links being looked through, under whatever is being read from it.
+    browsing: Option<Browsing>,
     /// What the outline's cursor was on before each jump, to go back through, and what it
     /// went back from, to go forward through.
     been: Vec<Under>,
@@ -423,6 +429,7 @@ impl App {
             jump: None,
             finding: None,
             results: None,
+            browsing: None,
             been: Vec::new(),
             ahead: Vec::new(),
             links: None,
@@ -894,6 +901,28 @@ impl App {
                         }
                     }
                 }
+                Done::Browsed {
+                    title,
+                    input,
+                    result,
+                } => match result {
+                    Ok((_, fetched)) => {
+                        self.close_reader()?;
+                        self.results = None;
+                        let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
+                        self.status.clear();
+                        self.browsing = Some(Browsing {
+                            title,
+                            input,
+                            items: fetched.posts,
+                            seen: HashSet::new(),
+                            cursor: 0,
+                            top: 0,
+                            height: 1,
+                        });
+                    }
+                    Err(error) => self.status = format!("{input}: {error}"),
+                },
                 Done::Found { input, result } => {
                     let entry = self.syncing.remove(&input);
                     match result {
@@ -1377,6 +1406,10 @@ impl App {
                     links.move_to(line.saturating_sub(1));
                 }
                 (Some(reader), _) => reader.put(line.saturating_sub(1), 0),
+                (None, _) if self.browsing.is_some() => {
+                    let browsing = self.browsing.as_mut().expect("checked");
+                    browsing.move_to(line.saturating_sub(1));
+                }
                 (None, Some(results)) => results.move_to(line.saturating_sub(1)),
                 (None, None) => self.jump_to(line.saturating_sub(1)),
             }
@@ -1392,6 +1425,7 @@ impl App {
                 KeyCode::Char('?') => self.help = true,
                 _ if self.links.is_some() => self.key_in_links(code, control, prefix),
                 _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
+                _ if self.browsing.is_some() => self.key_in_browsing(code, control, prefix),
                 _ if self.results.is_some() => self.key_in_results(code, control, prefix)?,
                 _ => self.key_in_outline(code, control, prefix)?,
             }
@@ -1503,6 +1537,94 @@ impl App {
     }
 
     /// A key in the list of what a search of every post found.
+    /// Fetches a source to look through: one by its name, the only one there is when nothing
+    /// is said, or any site or feed by its address.
+    fn browse_source(&mut self, what: &str) {
+        let sources = match self.feeds_file.as_ref().map(FeedsFile::sources) {
+            Some(Ok(sources)) => sources,
+            Some(Err(error)) => {
+                self.status = error.to_string();
+                return;
+            }
+            None => Source::usual(),
+        };
+        let asked = what.trim().to_lowercase();
+        let named = sources.iter().find(|source| source.name == asked);
+        let begun = sources
+            .iter()
+            .find(|source| !asked.is_empty() && source.title.to_lowercase().starts_with(&asked));
+        let (title, address) = match named.or(begun) {
+            Some(source) => (Some(source.title.clone()), source.url.clone()),
+            None if asked.contains('.') => (None, what.trim().to_string()),
+            None => {
+                let names: Vec<&str> = sources.iter().map(|s| s.name.as_str()).collect();
+                self.status = format!(":browse {}, or an address", names.join(", "));
+                return;
+            }
+        };
+        self.status = format!("fetching {}", title.as_deref().unwrap_or(&address));
+        self.jobs.browse(title, address);
+    }
+
+    /// Keys in a source's list of links.
+    #[allow(
+        clippy::match_same_arms,
+        reason = "a prefix's stray second key is dropped before the plain keys are tried"
+    )]
+    fn key_in_browsing(&mut self, code: KeyCode, control: bool, prefix: Option<char>) {
+        let Some(browsing) = &mut self.browsing else {
+            return;
+        };
+        let half = (browsing.height / 2).max(1) as isize;
+        let at = browsing.cursor;
+        let address = browsing.items.get(at).and_then(|item| item.url.clone());
+        match (prefix, code) {
+            (Some('g'), KeyCode::Char('g')) => browsing.move_to(0),
+            (Some('g'), KeyCode::Char('x')) => self.browse(address),
+            (Some('g'), KeyCode::Char('y')) => self.copy(address),
+            (Some(_), _) => {}
+            (None, KeyCode::Char('d')) if control => browsing.move_by(half),
+            (None, KeyCode::Char('u')) if control => browsing.move_by(-half),
+            (None, KeyCode::Char('f')) if control => browsing.move_by(half * 2),
+            (None, KeyCode::Char('b')) if control => browsing.move_by(-half * 2),
+            (None, _) if control => {}
+            (None, KeyCode::Char('g')) => self.prefix = Some('g'),
+            (None, KeyCode::Char('j') | KeyCode::Down) => browsing.move_by(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => browsing.move_by(-1),
+            (None, KeyCode::Char('G')) => browsing.move_to(usize::MAX),
+            (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => match address {
+                // Read here, from its own page. q comes back to the list.
+                Some(address) => {
+                    browsing.seen.insert(at);
+                    self.open_page(address);
+                }
+                None => self.status = "it has no address".to_string(),
+            },
+            (None, KeyCode::Char('o')) => {
+                browsing.seen.insert(at);
+                self.browse(address);
+            }
+            (None, KeyCode::Char('y')) => self.copy(address),
+            (None, KeyCode::Char('a')) => {
+                // The blog the link is on, found from the page as :add finds it.
+                if let Some(address) = address {
+                    self.status = format!("looking for a feed at {address}");
+                    self.jobs.find(address);
+                }
+            }
+            (None, KeyCode::Char('r')) => {
+                let (title, input) = (browsing.title.clone(), browsing.input.clone());
+                self.status = format!("fetching {title}");
+                self.jobs.browse(Some(title), input);
+            }
+            (
+                None,
+                KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
+            ) => self.browsing = None,
+            _ => {}
+        }
+    }
+
     /// Keys in the list of a page's links.
     #[allow(
         clippy::match_same_arms,
@@ -2062,6 +2184,8 @@ impl App {
             "sync" => self.sync()?,
             "set" | "se" => self.set_options(argument)?,
             "search" | "s" | "grep" => self.search(argument)?,
+            "browse" | "b" => self.browse_source(argument),
+            "hn" => self.browse_source("hn"),
             "add" => {
                 // With no address: the link under the cursor, or the page a link led to.
                 let here = self
@@ -2136,6 +2260,8 @@ impl App {
             links.draw(frame, body);
         } else if self.reader.is_some() {
             self.draw_reader(frame, body);
+        } else if let Some(browsing) = &mut self.browsing {
+            browsing.draw(frame, body, self.now);
         } else if let Some(results) = &mut self.results {
             results.draw(frame, body, self.now);
         } else {
@@ -2315,6 +2441,10 @@ impl App {
                     format!("{} — {}", reader.feed_title, reader.post.head.title),
                     false,
                 ),
+                None if self.browsing.is_some() => {
+                    let browsing = self.browsing.as_ref().expect("checked");
+                    (format!(":browse — {}", browsing.title), false)
+                }
                 None if self.results.is_some() => {
                     let results = self.results.as_ref().expect("checked");
                     let found = match results.hits.len() {
@@ -2418,6 +2548,71 @@ impl Links {
                 under = under.patch_style(Style::new().bg(theme::SURFACE0));
             }
             lines.extend([head, under]);
+        }
+        let area = Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+/// A source being looked through: what its feed has now, each a link to someone's page.
+/// Nothing of it is kept.
+struct Browsing {
+    title: String,
+    /// What was asked for, to fetch it again.
+    input: String,
+    items: Vec<NewPost>,
+    /// The ones opened since it was fetched, which are dimmed.
+    seen: HashSet<usize>,
+    cursor: usize,
+    top: usize,
+    /// How many lines the window showed when last drawn.
+    height: usize,
+}
+
+impl Browsing {
+    fn move_to(&mut self, item: usize) {
+        self.cursor = item.min(self.items.len().saturating_sub(1));
+    }
+
+    fn move_by(&mut self, by: isize) {
+        self.move_to(self.cursor.saturating_add_signed(by));
+    }
+
+    /// Draws a line for each link: its title, and the site it's on and its age at the right.
+    fn draw(&mut self, frame: &mut Frame, area: Rect, now: i64) {
+        self.height = (area.height as usize).max(1);
+        let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
+        self.top = self.top.min(self.cursor.saturating_sub(off));
+        self.top = self
+            .top
+            .max((self.cursor + off + 1).saturating_sub(self.height));
+        let width = area.width.saturating_sub(2).min(OUTLINE_WIDTH) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        let shown = self.items.iter().enumerate().skip(self.top);
+        for (index, item) in shown.take(self.height) {
+            let site = item.url.as_deref().map(host_of).unwrap_or_default();
+            let when = item.published.map_or(String::new(), |at| age(now, at));
+            let right = format!("  {site} {when:>3}");
+            let room = width.saturating_sub(right.width());
+            let title = match self.seen.contains(&index) {
+                true => theme::read(),
+                false => Style::new(),
+            };
+            let mut line = Line::from(vec![
+                Span::styled(format!("{:room$}", fit(&item.title, room)), title),
+                Span::styled(right, theme::faint()),
+            ]);
+            if index == self.cursor {
+                line = line.patch_style(theme::cursor());
+            }
+            lines.push(line);
+        }
+        if self.items.is_empty() {
+            lines.push(Line::styled("nothing there now", theme::faint()));
         }
         let area = Rect {
             x: area.x + 1,
@@ -3806,6 +4001,58 @@ mod tests {
         keys(&mut app, "4Gj");
         ctrl(&mut app, 'o');
         assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn a_source_is_looked_through_and_nothing_is_subscribed() {
+        let mut app = app();
+        let blogs = app.feeds.len();
+        keys(&mut app, ":browse nowhere\n");
+        assert_eq!(app.status, ":browse hn, lobsters, or an address");
+        let link = |n: i64| NewPost {
+            url: Some(format!("https://www.blog{n}.example/post")),
+            ..post(&format!("hn{n}"), &format!("Story {n}"), n, "")
+        };
+        let fetched = Fetched {
+            title: Some("Hacker News: Front Page".into()),
+            posts: (1..=3).map(link).collect(),
+            ..Default::default()
+        };
+        let done = Done::Browsed {
+            title: Some("Hacker News".into()),
+            input: "https://news.ycombinator.com/rss".into(),
+            result: Ok((String::new(), fetched)),
+        };
+        app.jobs.done_sender().send(done).unwrap();
+        while app.browsing.is_none() {
+            app.tick().unwrap();
+        }
+        let shown = screen(&mut app);
+        assert!(shown[0].trim_start().starts_with("Story 1"), "{shown:?}");
+        assert!(shown[0].contains("blog1.example"), "{shown:?}");
+        assert!(
+            shown.last().unwrap().contains(":browse — Hacker News"),
+            "{shown:?}"
+        );
+        // Enter on the second reads its page here, and q comes back to the list, on it.
+        keys(&mut app, "j\n");
+        let reader = app.reader.as_ref().expect("the page is open");
+        assert_eq!(
+            reader.post.head.url.as_deref(),
+            Some("https://www.blog2.example/post")
+        );
+        keys(&mut app, "q");
+        let browsing = app.browsing.as_ref().expect("back at the list");
+        assert!(app.reader.is_none());
+        assert_eq!((browsing.cursor, browsing.seen.contains(&1)), (1, true));
+        keys(&mut app, "y");
+        assert_eq!(
+            app.take_copied().as_deref(),
+            Some("https://www.blog2.example/post")
+        );
+        keys(&mut app, "q");
+        assert!(app.browsing.is_none());
+        assert_eq!(app.feeds.len(), blogs, "the outline is as it was");
     }
 
     #[test]

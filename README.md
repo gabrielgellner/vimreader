@@ -77,6 +77,13 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   carries summaries is noticed, and the articles of its newest posts are fetched with the feed,
   as are posts that break off at "Read more". `full_text` in `feeds.toml` overrides the guess.
 
+`:browse hn` (or `:hn`) fetches Hacker News's front page as a list of links to look through, and
+`:browse lobsters` does the same for Lobsters. `Enter` reads a link's page here and `q` comes back
+to the list, `o` opens it in the browser, `y` copies its address, `a` subscribes to the blog it's
+on, and `r` fetches the list again. Nothing of a source is subscribed to, kept, or put in the
+outline. `:browse <address>` looks through any site's feed the same way, and a `[[source]]` in
+`feeds.toml`, with a `name` and a `url`, adds one of your own.
+
 `:search <words>` lists every post that has the words, in its title or its text, the best match
 first, with the line that matched. `/` in the outline narrows it by the titles of blogs and posts.
 
