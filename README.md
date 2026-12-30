@@ -48,6 +48,9 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 - `Enter` reads the link here, with the article taken out of its page. `C-o` comes back and `C-i`
   goes forward again.
 - `gx` opens the link or picture under the cursor in the browser, and `o` the post itself.
+- A footnote's mark is in colour, and `Enter` on its line opens the note in a window by it. `Enter`
+  again is the line's next note, and a digit follows that link of the note's. Notes that are
+  cited are taken out of the post's end.
 - `K` shows what the word under the cursor means: from the dictionaries macOS has, and from
   Wiktionary when they don't have it or it isn't macOS.
 - `f` switches between the feed's text and the full text from the post's page.

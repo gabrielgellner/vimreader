@@ -28,6 +28,8 @@ pub type Pictures = HashMap<String, Placed>;
 /// What a stretch of a line is, beyond its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// A footnote's mark, as an index into the post's notes.
+    Note(usize),
     /// A link, as an index into the post's links.
     Link(usize),
     /// A picture, by its address.
@@ -96,12 +98,12 @@ impl Page<'_> {
                 prefix.iter().cloned().chain(spans).collect::<Spans>(),
             ));
         }
-        for (row, columns, link) in wrapped.links {
+        for (row, columns, target) in wrapped.links {
             let indent = width_of(if row == 0 { first } else { rest });
             self.marks.push(Mark {
                 line: from + row,
                 columns: columns.start + indent..columns.end + indent,
-                target: Target::Link(link),
+                target,
             });
         }
     }
@@ -227,6 +229,7 @@ impl Page<'_> {
                         text: label,
                         style: Default::default(),
                         link: None,
+                        note: None,
                     };
                     let rows = wrap(&[inline], room, theme::faint());
                     for (row, mut spans) in rows.into_iter().enumerate() {
@@ -278,11 +281,14 @@ fn style_of(inline: &Inline, base: Style) -> Style {
     if inline.link.is_some() {
         style = style.fg(theme::LINK).add_modifier(Modifier::UNDERLINED);
     }
+    if inline.note.is_some() {
+        style = style.fg(theme::ACCENT);
+    }
     style
 }
 
-/// A piece of a word: its text, its style, and the link it's part of.
-type Piece = (String, Style, Option<usize>);
+/// A piece of a word: its text, its style, and the link or footnote's mark it's part of.
+type Piece = (String, Style, Option<Target>);
 
 /// A word: its pieces, and the style of the space before it if there was one. A piece's style
 /// changes mid-word where a link ends against a full stop.
@@ -313,7 +319,11 @@ fn tokens(inlines: &[Inline], base: Style) -> Vec<Token> {
                 before = Some(style);
             }
             if !part.is_empty() {
-                word.push((part.to_string(), style, inline.link));
+                let target = inline
+                    .note
+                    .map(Target::Note)
+                    .or(inline.link.map(Target::Link));
+                word.push((part.to_string(), style, target));
             }
         }
     }
@@ -326,21 +336,21 @@ fn tokens(inlines: &[Inline], base: Style) -> Vec<Token> {
 /// Wrapped text: its rows, and where each link is, as a row, its columns there, and the link.
 pub struct Wrapped {
     pub rows: Vec<Spans>,
-    pub links: Vec<(usize, Range<usize>, usize)>,
+    pub links: Vec<(usize, Range<usize>, Target)>,
 }
 
 impl Wrapped {
     /// Notes that columns of a row are part of a link, joining them to the stretch before when
     /// that is the same link with at most a space between.
-    fn mark(&mut self, row: usize, columns: Range<usize>, link: Option<usize>) {
+    fn mark(&mut self, row: usize, columns: Range<usize>, link: Option<&Target>) {
         let Some(link) = link else { return };
         match self.links.last_mut() {
             Some((last_row, last, last_link))
-                if *last_row == row && *last_link == link && last.end + 1 >= columns.start =>
+                if *last_row == row && last_link == link && last.end + 1 >= columns.start =>
             {
                 last.end = columns.end;
             }
-            _ => self.links.push((row, columns, link)),
+            _ => self.links.push((row, columns, link.clone())),
         }
     }
 }
@@ -381,7 +391,7 @@ pub fn wrap_marked(inlines: &[Inline], width: usize, base: Style) -> Wrapped {
         for (text, style, link) in pieces {
             if word <= width {
                 let wide = text.width();
-                wrapped.mark(wrapped.rows.len(), used..used + wide, link);
+                wrapped.mark(wrapped.rows.len(), used..used + wide, link.as_ref());
                 used += wide;
                 line.push(Span::styled(text, style));
                 continue;
@@ -392,7 +402,7 @@ pub fn wrap_marked(inlines: &[Inline], width: usize, base: Style) -> Wrapped {
             for character in text.chars() {
                 let wide = character.width().unwrap_or(0);
                 if used + wide > width && used > 0 {
-                    wrapped.mark(wrapped.rows.len(), start..used, link);
+                    wrapped.mark(wrapped.rows.len(), start..used, link.as_ref());
                     line.push(Span::styled(std::mem::take(&mut piece), style));
                     wrapped.rows.push(std::mem::take(&mut line));
                     used = 0;
@@ -401,7 +411,7 @@ pub fn wrap_marked(inlines: &[Inline], width: usize, base: Style) -> Wrapped {
                 piece.push(character);
                 used += wide;
             }
-            wrapped.mark(wrapped.rows.len(), start..used, link);
+            wrapped.mark(wrapped.rows.len(), start..used, link.as_ref());
             line.push(Span::styled(piece, style));
         }
     }

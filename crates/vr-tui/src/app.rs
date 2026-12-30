@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 use vr_core::dict::{self, Kind, Part};
-use vr_core::doc::Inline;
+use vr_core::doc::{Doc, Inline};
 use vr_core::fetch::{Fetched, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, PostHead, Store, StoreError};
@@ -24,7 +24,7 @@ use vr_core::subs::{Entry, FeedsFile};
 use crate::graphics;
 use crate::jobs::{Done, Jobs};
 use crate::jump::Jump;
-use crate::layout::{Target, fit, wrap};
+use crate::layout::{Pictures, Target, fit, lay_out, wrap};
 use crate::reader::{Reader, Shown, View};
 use crate::theme;
 
@@ -63,8 +63,11 @@ const HELP: &[(&str, &str)] = &[
     ("gg G  C-d C-u", "top, bottom; half a page down, up"),
     ("Space C-f C-b", "a page down, down, up"),
     ("C-e C-y", "the window alone, a line down, up"),
-    ("Tab S-Tab", "the next, the previous link"),
-    ("Enter", "read the link under the cursor here"),
+    ("Tab S-Tab", "the next, the previous link or footnote"),
+    (
+        "Enter",
+        "read the link under the cursor here, or open the line's footnote",
+    ),
     (
         "gx",
         "open the link or picture under the cursor in the browser",
@@ -904,6 +907,7 @@ impl App {
             .and_then(|reader| match reader.target()? {
                 Target::Link(link) => reader.link(*link).map(str::to_string),
                 Target::Picture(src) => Some(src.clone()),
+                Target::Note(_) => None,
             });
         match url {
             Some(url) => self.browse(Some(url)),
@@ -987,6 +991,21 @@ impl App {
                 KeyCode::PageUp => lookup.top = lookup.top.saturating_sub(page),
                 KeyCode::Char('g') => lookup.top = 0,
                 KeyCode::Char('G') => lookup.top = usize::MAX / 2,
+                // In a footnote: a link of its by its number, and the line's next footnote.
+                KeyCode::Char(digit @ '1'..='9') if !lookup.links.is_empty() => {
+                    let url = lookup.links.get(digit as usize - '1' as usize).cloned();
+                    if let Some(url) = url {
+                        self.lookup = None;
+                        self.open_page(url);
+                    }
+                }
+                KeyCode::Enter => {
+                    let next = lookup.note_at.take();
+                    self.lookup = None;
+                    if let Some((line, after)) = next {
+                        self.open_note(line, after);
+                    }
+                }
                 _ => self.lookup = None,
             }
             return Ok(());
@@ -1045,6 +1064,27 @@ impl App {
             self.count = count;
         }
         Ok(())
+    }
+
+    /// Opens the first footnote cited on a line at or after a column, in a window over the
+    /// text. False when there's none.
+    fn open_note(&mut self, line: usize, from: usize) -> bool {
+        let Some(reader) = &self.reader else {
+            return false;
+        };
+        // On the mark itself the cursor may be past its first column.
+        let found = match reader.target() {
+            Some(Target::Note(note)) if reader.cursor == (line, from) => Some((*note, from + 1)),
+            _ => reader.note_on_line(line, from),
+        };
+        let Some((note, after)) = found else {
+            return false;
+        };
+        let Some(doc) = reader.note(note) else {
+            return false;
+        };
+        self.lookup = Some(Lookup::note(note, doc, (line, after)));
+        true
     }
 
     /// `:set`, for the options Vim has that mean something here: `number` and
@@ -1321,7 +1361,17 @@ impl App {
                     }
                 }
                 Some(Target::Picture(_)) => self.browse_target(),
-                None => self.status = "no link under the cursor".to_string(),
+                // A footnote under the cursor, or else the first on the line.
+                Some(Target::Note(_)) => {
+                    let (line, column) = reader.cursor;
+                    self.open_note(line, column);
+                }
+                None => {
+                    let line = reader.cursor.0;
+                    if !self.open_note(line, 0) {
+                        self.status = "no link or footnote here".to_string();
+                    }
+                }
             },
             (None, KeyCode::Char(']')) => self.open_neighbour(true)?,
             (None, KeyCode::Char('[')) => self.open_neighbour(false)?,
@@ -1491,7 +1541,8 @@ impl App {
         }
         self.draw_bottom(frame, bottom);
         if let Some(lookup) = &mut self.lookup {
-            lookup.draw(frame, body);
+            let row = self.reader.as_ref().and_then(Reader::cursor_in_window);
+            lookup.draw(frame, body, row.map(|(_, down)| down));
         }
         if self.help {
             draw_help(frame, body);
@@ -1634,6 +1685,13 @@ impl App {
                     };
                     (reader.link(*link).unwrap_or_default().to_string(), false)
                 }
+                // And how the footnote under it starts.
+                Some(reader) if matches!(reader.target(), Some(Target::Note(_))) => {
+                    let Some(Target::Note(note)) = reader.target() else {
+                        unreachable!("matched above")
+                    };
+                    (reader.note_start(*note), false)
+                }
                 Some(reader) => (
                     format!("{} — {}", reader.feed_title, reader.post.head.title),
                     false,
@@ -1726,6 +1784,12 @@ fn draw_jump(frame: &mut Frame, column: Rect, top: usize, jump: &Jump) {
 struct Lookup {
     word: String,
     parts: Vec<Part>,
+    /// A footnote, when that's what the window is for and not a word.
+    note: Option<Doc>,
+    /// Where the footnote's links go, in the order they're numbered under it.
+    links: Vec<String>,
+    /// The line the footnote is cited on and the column after its mark, to find the next from.
+    note_at: Option<(usize, usize)>,
     top: usize,
     /// How many lines the window showed when last drawn.
     height: usize,
@@ -1736,8 +1800,29 @@ impl Lookup {
         Self {
             word,
             parts,
+            note: None,
+            links: Vec::new(),
+            note_at: None,
             top: 0,
             height: 0,
+        }
+    }
+
+    fn note(number: usize, doc: Doc, at: (usize, usize)) -> Self {
+        let mut links: Vec<String> = Vec::new();
+        for mark in lay_out(&doc, ENTRY_WIDTH, &Pictures::new()).marks {
+            if let Target::Link(link) = mark.target
+                && let Some(url) = doc.links.get(link)
+                && !links.contains(url)
+            {
+                links.push(url.clone());
+            }
+        }
+        Self {
+            note: Some(doc),
+            links,
+            note_at: Some(at),
+            ..Self::new(format!("note {}", number + 1), Vec::new())
         }
     }
 
@@ -1745,6 +1830,20 @@ impl Lookup {
     /// from a dot, and a gap before each part of speech and section.
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let accent = Style::new().fg(theme::ACCENT);
+        if let Some(note) = &self.note {
+            // The note's text, and under it where its links go, numbered to be followed.
+            let mut lines = lay_out(note, width, &Pictures::new()).lines;
+            if !self.links.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            for (number, url) in self.links.iter().enumerate().take(9) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", number + 1), accent),
+                    Span::styled(fit(url, width.saturating_sub(2)), theme::faint()),
+                ]));
+            }
+            return lines;
+        }
         let mut lines: Vec<Line> = Vec::new();
         for part in &self.parts {
             let text = part.text.as_str();
@@ -1766,6 +1865,7 @@ impl Lookup {
                 text: text.to_string(),
                 style: Default::default(),
                 link: None,
+                note: None,
             };
             let rows = wrap(&[inline], width.saturating_sub(indent).max(8), style);
             for (row, mut spans) in rows.into_iter().enumerate() {
@@ -1780,7 +1880,9 @@ impl Lookup {
         lines
     }
 
-    fn draw(&mut self, frame: &mut Frame, area: Rect) {
+    /// Draws the window under the cursor's line where there's room, over it where there's
+    /// that, and in the middle otherwise: by what it's about, and not on top of it.
+    fn draw(&mut self, frame: &mut Frame, area: Rect, row: Option<u16>) {
         // The frame and a column of padding on each side.
         let width = (ENTRY_WIDTH as u16 + 4).min(area.width);
         let lines = self.lines(width.saturating_sub(4) as usize);
@@ -1789,7 +1891,12 @@ impl Lookup {
         self.top = self.top.min(lines.len().saturating_sub(self.height));
         let window = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
-            y: area.y + area.height.saturating_sub(height) / 2,
+            y: area.y
+                + match row {
+                    Some(row) if row + 1 + height <= area.height => row + 1,
+                    Some(row) if row >= height => row - height,
+                    _ => area.height.saturating_sub(height) / 2,
+                },
             width,
             height: height.min(area.height),
         };
@@ -2487,6 +2594,56 @@ mod tests {
         let shown = screen(&mut app);
         assert!(shown[0].trim_start().starts_with("1 "), "{shown:?}");
         assert!(shown[1].trim_start().starts_with("0 "), "{shown:?}");
+    }
+
+    #[test]
+    fn a_footnote_opens_where_it_is_cited() {
+        let mut store = Store::in_memory().unwrap();
+        let html = "<p>Said.<sup><a href='#fn1'>1</a></sup> Again.<sup><a href='#fn2'>2</a></sup></p>\
+                    <ol><li id='fn1'>The first, with <a href='https://n.example/x'>a link</a>.</li>\
+                    <li id='fn2'>The second.</li></ol>";
+        let fetched = Fetched {
+            title: Some("Noted".into()),
+            posts: vec![post("n1", "Notes", 1, html)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://noted.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        keys(&mut app, "jl");
+        let shown = screen(&mut app);
+        assert_eq!(shown[3].trim(), "Said.¹ Again.²");
+        assert!(
+            !shown.join("\n").contains("The first"),
+            "the notes are out of the text"
+        );
+
+        // Enter anywhere on the line is its first note, and again its next.
+        keys(&mut app, "3j\n");
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains("┌ note 1 ─"), "{shown}");
+        assert!(shown.contains("The first, with a link."), "{shown}");
+        assert!(shown.contains("1 https://n.example/x"), "{shown}");
+        keys(&mut app, "\n");
+        let shown = screen(&mut app).join("\n");
+        assert!(
+            shown.contains("┌ note 2 ─") && shown.contains("The second."),
+            "{shown}"
+        );
+        keys(&mut app, "\n");
+        assert!(app.lookup.is_none(), "there's no third");
+
+        // Tab stops on a mark, the bottom line says how the note starts, and Enter is that one.
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert!(screen(&mut app).pop().unwrap().contains("The second."));
+        keys(&mut app, "\n");
+        assert_eq!(app.lookup.as_ref().unwrap().word, "note 2");
+        // A link of the note's, by its number.
+        keys(&mut app, "q0\n1");
+        assert_eq!(app.status, "fetching https://n.example/x");
+        assert!(app.lookup.is_none() && app.back.len() == 1);
     }
 
     #[test]

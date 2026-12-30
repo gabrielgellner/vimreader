@@ -202,6 +202,7 @@ impl Reader {
             text: text.to_string(),
             style: Default::default(),
             link: None,
+            note: None,
         };
         let title = wrap(&[plain(&self.post.head.title)], width, theme::heading());
         let about = wrap(&[plain(&self.about)], width, theme::faint());
@@ -577,6 +578,50 @@ impl Reader {
             .find(|mark| mark.line == line && mark.columns.contains(&column))
     }
 
+    /// The first footnote's mark on a line at or after a column: the note, and the column
+    /// its mark ends before.
+    pub fn note_on_line(&self, line: usize, from: usize) -> Option<(usize, usize)> {
+        self.marks
+            .iter()
+            .filter(|mark| mark.line == line && mark.columns.start >= from)
+            .find_map(|mark| match mark.target {
+                Target::Note(note) => Some((note, mark.columns.end)),
+                _ => None,
+            })
+    }
+
+    /// A footnote as a text of its own, with the post's links, to lay out in a window.
+    pub fn note(&self, note: usize) -> Option<Doc> {
+        Some(Doc {
+            blocks: self.doc.notes.get(note)?.clone(),
+            links: self.doc.links.clone(),
+            notes: Vec::new(),
+        })
+    }
+
+    /// How a footnote starts, on one line.
+    pub fn note_start(&self, note: usize) -> String {
+        fn text(blocks: &[Block], out: &mut String) {
+            for block in blocks {
+                match block {
+                    Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
+                        inlines.iter().for_each(|inline| out.push_str(&inline.text));
+                        out.push(' ');
+                    }
+                    Block::Quote(inner) => text(inner, out),
+                    Block::List { items, .. } => items.iter().for_each(|item| text(item, out)),
+                    _ => {}
+                }
+            }
+        }
+        let mut start = String::new();
+        text(
+            self.doc.notes.get(note).map_or(&[][..], |n| &n[..]),
+            &mut start,
+        );
+        start.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// Where a link goes.
     pub fn link(&self, link: usize) -> Option<&str> {
         self.doc.links.get(link).map(String::as_str)
@@ -588,7 +633,7 @@ impl Reader {
         let cursor = self.cursor;
         // Pictures are passed over: in a post full of them they'd be most of the stops.
         let other = |mark: &&Mark| {
-            matches!(mark.target, Target::Link(_)) && Some(&mark.target) != here.as_ref()
+            !matches!(mark.target, Target::Picture(_)) && Some(&mark.target) != here.as_ref()
         };
         let found = if forward {
             self.marks
