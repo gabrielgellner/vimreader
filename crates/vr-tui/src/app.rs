@@ -84,6 +84,7 @@ const HELP: &[(&str, &str)] = &[
         "zt zz zb",
         "the cursor's line to the window's top, middle, bottom",
     ),
+    ("za Enter", "open or shut the box on the cursor's line"),
     ("K", "what the word under the cursor means"),
     ("C-o C-i", "back from a link, and forward again"),
     ("] [", "the next, the previous post from the same blog"),
@@ -951,7 +952,7 @@ impl App {
             .and_then(|reader| match reader.target()? {
                 Target::Link(link) => reader.link(*link).map(str::to_string),
                 Target::Picture(src) => Some(src.clone()),
-                Target::Note(_) => None,
+                Target::Note(_) | Target::Details(_) => None,
             });
         match url {
             Some(url) => self.browse(Some(url)),
@@ -1528,6 +1529,11 @@ impl App {
         match (prefix, code) {
             (Some('g'), KeyCode::Char('g')) => reader.go_top(),
             (Some('g'), KeyCode::Char('x')) => self.browse_target(),
+            (Some('z'), KeyCode::Char('a' | 'o' | 'c')) => {
+                if !reader.toggle_details() {
+                    self.status = "nothing on this line opens".to_string();
+                }
+            }
             (Some('z'), KeyCode::Char('t') | KeyCode::Enter) => reader.view(View::Top),
             (Some('z'), KeyCode::Char('z' | '.')) => reader.view(View::Middle),
             (Some('z'), KeyCode::Char('b' | '-')) => reader.view(View::Bottom),
@@ -1613,9 +1619,12 @@ impl App {
                     let (line, column) = reader.cursor;
                     self.open_note(line, column);
                 }
+                Some(Target::Details(_)) => {
+                    reader.toggle_details();
+                }
                 None => {
                     let line = reader.cursor.0;
-                    if !self.open_note(line, 0) {
+                    if !reader.toggle_details() && !self.open_note(line, 0) {
                         self.status = "no link or footnote here".to_string();
                     }
                 }
@@ -3168,6 +3177,39 @@ mod tests {
         assert!(app.reader.is_none() && app.results.is_some());
         keys(&mut app, "q");
         assert!(app.results.is_none());
+    }
+
+    #[test]
+    fn a_box_opens_and_shuts_under_the_cursor() {
+        let mut store = Store::in_memory().unwrap();
+        let html = "<p>Before.</p><details><summary>The proof</summary><p>It follows.</p></details>\
+                    <p>After.</p>";
+        let fetched = Fetched {
+            title: Some("Boxed".into()),
+            posts: vec![post("b1", "Boxes", 1, html)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://boxed.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        keys(&mut app, "jl");
+        screen(&mut app);
+        keys(&mut app, "5j");
+        let shown = screen(&mut app);
+        assert_eq!(shown[5].trim(), "▸ The proof");
+        assert_eq!(shown[7].trim(), "After.");
+        keys(&mut app, "za");
+        let shown = screen(&mut app);
+        assert_eq!(shown[5].trim(), "▾ The proof");
+        assert_eq!(shown[6].trim(), "│ It follows.");
+        assert_eq!(
+            app.reader.as_ref().unwrap().cursor.0,
+            5,
+            "the cursor stays on the summary"
+        );
+        keys(&mut app, "\n");
+        assert_eq!(screen(&mut app)[7].trim(), "After.");
+        keys(&mut app, "jza");
+        assert_eq!(app.status, "nothing on this line opens");
     }
 
     #[test]

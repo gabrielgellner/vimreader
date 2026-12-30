@@ -46,6 +46,11 @@ pub enum Block {
     },
     /// Rows of cells, each cell as plain text.
     Table(Vec<Vec<String>>),
+    /// A box that opens: what it's called, and what's in it.
+    Details {
+        summary: Vec<Inline>,
+        blocks: Vec<Block>,
+    },
     Rule,
 }
 
@@ -236,6 +241,7 @@ impl Doc {
                 .map(|block| match block {
                     Block::Paragraph(inlines) | Block::Heading { inlines, .. } => of(inlines),
                     Block::Quote(inner) => count(inner),
+                    Block::Details { summary, blocks } => of(summary) + count(blocks),
                     Block::List { items, .. } => items.iter().map(|item| count(item)).sum(),
                     Block::Code(code) => code.split_whitespace().count(),
                     Block::Table(rows) => rows
@@ -280,7 +286,6 @@ fn is_hidden(name: &str) -> bool {
             | "noscript"
             | "template"
             | "svg"
-            | "iframe"
             | "form"
             | "button"
             | "input"
@@ -288,8 +293,6 @@ fn is_hidden(name: &str) -> bool {
             | "textarea"
             | "head"
             | "title"
-            | "audio"
-            | "video"
             | "object"
     )
 }
@@ -532,6 +535,55 @@ impl Reader<'_> {
                         });
                     }
                 }
+                "iframe" | "video" | "audio" | "embed" => {
+                    // What can't be shown is named, with where it is, and not dropped.
+                    let source = child.descendants().find_map(|node| {
+                        let element = node.value().as_element()?;
+                        element.attr("src").or(element.attr("data-src"))
+                    });
+                    if let Some(source) = source.filter(|src| !src.trim().is_empty()) {
+                        let (what, url) = embedded(name, &self.resolve(source.trim()));
+                        flow.flush();
+                        self.links.push(url);
+                        flow.blocks.push(Block::Paragraph(vec![Inline {
+                            text: format!("▶ {what}"),
+                            style,
+                            link: Some(self.links.len() - 1),
+                            note: None,
+                        }]));
+                    }
+                }
+                "details" => {
+                    flow.flush();
+                    let is_summary = |node: &NodeRef<Node>| {
+                        node.value()
+                            .as_element()
+                            .is_some_and(|e| e.name() == "summary")
+                    };
+                    let mut head = Flow::default();
+                    if let Some(summary) = child.children().find(is_summary) {
+                        self.walk(summary, &mut head, style, link);
+                    }
+                    let mut summary = head.take();
+                    if summary.is_empty() {
+                        summary.push(Inline {
+                            text: "Details".into(),
+                            style,
+                            link: None,
+                            note: None,
+                        });
+                    }
+                    // The summary is passed over where it's met among what's inside.
+                    let blocks = self.inner(child, style, link);
+                    flow.blocks.push(Block::Details { summary, blocks });
+                }
+                "summary"
+                    if child.parent().is_some_and(|parent| {
+                        parent
+                            .value()
+                            .as_element()
+                            .is_some_and(|e| e.name() == "details")
+                    }) => {}
                 "table" => {
                     flow.flush();
                     let rows: Vec<Vec<String>> = child
@@ -656,6 +708,30 @@ impl Reader<'_> {
         flow.flush();
         flow.blocks
     }
+}
+
+/// What an embedded thing is called, and the address to open it at: a video on YouTube is at
+/// its own page, not the player's.
+fn embedded(element: &str, source: &str) -> (String, String) {
+    let url = Url::parse(source).ok();
+    let host = url
+        .as_ref()
+        .and_then(|url| url.host_str())
+        .map(|host| host.trim_start_matches("www.").to_string())
+        .unwrap_or_default();
+    let video = url.as_ref().and_then(|url| {
+        let id = url.path().strip_prefix("/embed/")?;
+        matches!(host.as_str(), "youtube.com" | "youtube-nocookie.com")
+            .then(|| format!("https://www.youtube.com/watch?v={id}"))
+    });
+    let what = match (element, &video) {
+        (_, Some(_)) => "video on YouTube".to_string(),
+        ("video", _) => format!("video · {host}"),
+        ("audio", _) => format!("audio · {host}"),
+        _ if host.contains("vimeo") => "video on Vimeo".to_string(),
+        _ => format!("embedded from {host}"),
+    };
+    (what, video.unwrap_or_else(|| source.to_string()))
 }
 
 /// A footnote's number raised, as `¹²`. Nothing when the text isn't a short number.
@@ -799,6 +875,48 @@ mod tests {
             None,
         );
         assert_eq!(doc.words(), 5);
+    }
+
+    #[test]
+    fn embeds_are_named_and_details_keep_their_summary() {
+        let doc = parse(
+            "<p>Watch:</p><iframe src='https://www.youtube.com/embed/abc123?rel=0'></iframe>\
+             <video controls><source src='/clip.mp4'>No video for you.</video>\
+             <details><summary>The <b>proof</b></summary><p>It follows.</p></details>",
+            Some("https://a.example/p"),
+        );
+        let link = |text: &str, link| Inline {
+            link: Some(link),
+            ..plain(text)
+        };
+        assert_eq!(
+            doc.blocks,
+            [
+                Block::Paragraph(vec![plain("Watch:")]),
+                Block::Paragraph(vec![link("▶ video on YouTube", 0)]),
+                Block::Paragraph(vec![link("▶ video · a.example", 1)]),
+                Block::Details {
+                    summary: vec![
+                        plain("The "),
+                        Inline {
+                            style: Style {
+                                bold: true,
+                                ..Style::default()
+                            },
+                            ..plain("proof")
+                        }
+                    ],
+                    blocks: vec![Block::Paragraph(vec![plain("It follows.")])],
+                },
+            ]
+        );
+        assert_eq!(
+            doc.links,
+            [
+                "https://www.youtube.com/watch?v=abc123",
+                "https://a.example/clip.mp4"
+            ]
+        );
     }
 
     #[test]
