@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use vr_core::fetch::Client;
-use vr_core::store::Store;
+use vr_core::store::{Feed, Store};
 use vr_core::subs::FeedsFile;
 use vr_tui::app::{import, not_subscribed, save_outcome, subscribe};
 use vr_tui::jobs::{Done, Jobs};
@@ -26,6 +26,8 @@ struct Cli {
 enum Command {
     /// Subscribe to a feed, or to the feed of a site
     Add { addresses: Vec<String> },
+    /// Drop a subscription, named by its address or by part of its title
+    Remove { subscriptions: Vec<String> },
     /// Subscribe to every feed in an OPML file
     Import { file: PathBuf },
     /// Subscribe to what feeds.toml lists and isn't here yet, then fetch every subscription
@@ -63,6 +65,28 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Some(Command::Remove { subscriptions }) => {
+            for named in subscriptions {
+                let found = matching(&store.feeds()?, &named);
+                match found.as_slice() {
+                    [] => eprintln!("{named}: no such subscription"),
+                    [feed] => {
+                        store.remove_feed(feed.id)?;
+                        // Out of the file too, or the next start would subscribe to it again.
+                        let listed = [Some(feed.url.as_str()), feed.source.as_deref()];
+                        let listed: Vec<&str> = listed.into_iter().flatten().collect();
+                        feeds_file.remove(&listed)?;
+                        println!("unsubscribed from {}", feed.title);
+                    }
+                    several => {
+                        eprintln!("{named}: which one?");
+                        for feed in several {
+                            eprintln!("  {}\t{}", feed.title, feed.url);
+                        }
+                    }
+                }
+            }
+        }
         Some(Command::Import { file }) => {
             let added = import(&store, Some(&feeds_file), &file)?;
             println!("{added} new subscriptions");
@@ -91,6 +115,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// The subscriptions a name picks out: the one at that address, or else every one with it in its
+/// title, whatever the case.
+fn matching(feeds: &[Feed], named: &str) -> Vec<Feed> {
+    let at = |feed: &&Feed| feed.url == named || feed.source.as_deref() == Some(named);
+    let exact: Vec<Feed> = feeds.iter().filter(at).cloned().collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let named = named.to_lowercase();
+    feeds
+        .iter()
+        .filter(|feed| feed.title.to_lowercase().contains(&named))
+        .cloned()
+        .collect()
 }
 
 /// Fetches every subscription and says what came of each that had news or failed.
