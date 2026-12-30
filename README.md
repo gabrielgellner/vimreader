@@ -135,7 +135,12 @@ points = 20                  # with this many points or more; 30 with nothing sa
 
 [browse]
 mute = ["election", "white house"]
+queue = ["philosophy", "jewish", "zig"]   # subjects or sources; every subject with nothing said
 ```
+
+`:queue`, or "For you" at the top of `Space b`, is one list made from several sources: the eight
+newest links of each, dealt out in turn so none crowds the rest. Left out are muted links, links
+opened from any source before, and links to blogs already subscribed to.
 
 A link with a muted word or phrase in its title is left out, and the count of those is shown.
 Only whole words count, in any case: `trump` leaves "A trumpet lesson" alone. A blog looked

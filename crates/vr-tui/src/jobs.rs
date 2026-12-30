@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use vr_core::dict::Part;
-use vr_core::fetch::{Article, Client, Fetched, Outcome};
+use vr_core::fetch::{Article, Client, Fetched, NewPost, Outcome};
 use vr_core::store::Feed;
 
 use crate::graphics::{self, Picture};
@@ -60,6 +60,33 @@ pub struct Jobs {
     pub done: Receiver<Done>,
     /// The folder fetched pictures are kept in, as their files came.
     cache: Option<PathBuf>,
+}
+
+/// What the queue is asked for by, in place of an address.
+pub const QUEUE: &str = "queue";
+/// How many of a source's newest links the queue takes.
+const QUEUE_FROM_EACH: usize = 8;
+
+/// One list from several: the first of each, then the second of each, and so on. A link that
+/// more than one has is taken once.
+fn dealt(lists: Vec<Vec<NewPost>>) -> Fetched {
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut lists: Vec<_> = lists.into_iter().map(Vec::into_iter).collect();
+    let mut had = std::collections::HashSet::new();
+    let mut posts = Vec::new();
+    for _ in 0..longest {
+        for list in &mut lists {
+            if let Some(post) = list.next()
+                && had.insert(post.url.clone().unwrap_or_else(|| post.guid.clone()))
+            {
+                posts.push(post);
+            }
+        }
+    }
+    Fetched {
+        posts,
+        ..Fetched::default()
+    }
 }
 
 /// A name for an address's file in the cache: FNV-1a, which is the same on every run.
@@ -221,6 +248,44 @@ impl Jobs {
         });
     }
 
+    /// Fetches several sources at once and deals their newest links out in turn, one from each,
+    /// so no source crowds the rest. One [`Done::Browsed`] comes back, for [`QUEUE`]; it fails
+    /// only when every source does.
+    pub fn queue(&self, sources: Vec<String>) {
+        let (client, sender) = (self.client.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let fetching: Vec<_> = sources
+                .into_iter()
+                .map(|url| {
+                    let client = client.clone();
+                    thread::spawn(move || client.find(&url).map(|(_, fetched)| fetched.posts))
+                })
+                .collect();
+            let mut lists = Vec::new();
+            let mut failed = None;
+            for fetch in fetching {
+                match fetch.join() {
+                    Ok(Ok(mut posts)) => {
+                        posts.sort_by_key(|post| std::cmp::Reverse(post.published));
+                        posts.truncate(QUEUE_FROM_EACH);
+                        lists.push(posts);
+                    }
+                    Ok(Err(error)) => failed = Some(error.to_string()),
+                    Err(_) => failed = Some("a fetch stopped short".to_string()),
+                }
+            }
+            let result = match (lists.is_empty(), failed) {
+                (true, Some(error)) => Err(error),
+                _ => Ok((String::new(), dealt(lists))),
+            };
+            let _ = sender.send(Done::Browsed {
+                title: Some("For you".to_string()),
+                input: QUEUE.to_string(),
+                result,
+            });
+        });
+    }
+
     /// Fetches a list of blogs, as OPML. One [`Done::Blogs`] comes back.
     pub fn blogs(&self, url: &'static str) {
         let (client, sender) = (self.client.clone(), self.sender.clone());
@@ -237,5 +302,29 @@ impl Jobs {
             let result = client.find(&input).map_err(|e| e.to_string());
             let _ = sender.send(Done::Found { input, result });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_are_dealt_in_turn_and_a_link_is_taken_once() {
+        let link = |name: &str| NewPost {
+            guid: name.to_string(),
+            url: Some(format!("https://{name}.example/")),
+            title: name.to_string(),
+            author: None,
+            published: None,
+            html: String::new(),
+        };
+        let lists = vec![
+            vec![link("a1"), link("a2"), link("a3")],
+            vec![link("b1")],
+            vec![link("c1"), link("a2")],
+        ];
+        let titles: Vec<String> = dealt(lists).posts.into_iter().map(|p| p.title).collect();
+        assert_eq!(titles, ["a1", "b1", "c1", "a2", "a3"]);
     }
 }
