@@ -55,7 +55,8 @@ it, and on WordPress whatever the site files as video or podcast, or a stub of u
 
 ## Reading
 
-A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`, `C-d C-u`.
+A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`, `C-d C-u`, and
+`H M L` for the top, middle and bottom of the window, here and in the outline and every list.
 
 - A count before a key does it that many times: `3j`, `2w`. `5G` goes to the fifth line.
 - `s` jumps to text in sight, as flash.nvim does: type what's there, then the letter that appears
