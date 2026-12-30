@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod graphics;
+mod hints;
 pub mod jobs;
 mod jump;
 pub mod layout;

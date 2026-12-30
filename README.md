@@ -154,6 +154,12 @@ left. If one of its posts is opened after the first day it stays, as a subscript
 rest; if none is, it's unsubscribed from without a word. `:keep` on it ends the trial early, and
 `:unsubscribe` does the other. In `feeds.toml` a trial is `trial = true`.
 
+A first key that waits, `Space`, `g`, `z`, `]` or `[`, is shown what can follow it after a
+moment, in a window at the corner. The `:` line is a window in the middle, with the commands that
+match what's typed listed under it, and after `:browse` or `:set` what those take. `Tab` and
+`C-n` go on through the list, `S-Tab` and `C-p` back, each put in the line as it's chosen. Three
+letters of a command's name are enough to run it when no other begins with them.
+
 `Space e` (or `:elsewhere`) lists the sites your blogs link to, counted from the posts already
 fetched: first those more than one blog links to, then those found to have a feed, then those
 linked from posts you read. Under each is the newest post that links there. `Enter` lists what the
