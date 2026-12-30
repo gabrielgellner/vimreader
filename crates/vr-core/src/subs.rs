@@ -39,6 +39,8 @@ pub struct Entry {
     /// How much of it reaches the outline: `"pinned"` or `"quiet"`, and the usual when the
     /// file doesn't say.
     pub level: Level,
+    /// Whether it's on trial: `trial = true`, which the program takes out when it stays.
+    pub trial: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -290,6 +292,7 @@ impl FeedsFile {
                     title: text("title").map(str::to_string),
                     full_text: table.get("full_text").and_then(Item::as_bool),
                     level: text("level").map_or(Level::Normal, Level::named),
+                    trial: table.get("trial").and_then(Item::as_bool) == Some(true),
                 })
             })
             .collect()
@@ -411,6 +414,32 @@ impl FeedsFile {
                 entry.remove("level");
             }
             level => entry["level"] = value(level.name()),
+        }
+        self.write(&document)?;
+        Ok(true)
+    }
+
+    /// Marks a feed's entry as on trial, or takes the mark out. False when the file has no
+    /// such entry.
+    pub fn set_trial(&self, urls: &[&str], trial: bool) -> Result<bool, SubsError> {
+        let mut document = self.document()?;
+        let entry = document
+            .get_mut("feed")
+            .and_then(Item::as_array_of_tables_mut)
+            .and_then(|feeds| {
+                feeds.iter_mut().find(|table| {
+                    let url = table.get("url").and_then(Item::as_str);
+                    url.is_some_and(|url| urls.contains(&url.trim()))
+                })
+            });
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        match trial {
+            true => entry["trial"] = value(true),
+            false => {
+                entry.remove("trial");
+            }
         }
         self.write(&document)?;
         Ok(true)
@@ -634,6 +663,17 @@ mod tests {
     }
 
     #[test]
+    fn a_trial_is_marked_and_the_mark_taken_out() {
+        let file = file("trial", Some("[[feed]]\nurl = \"a.example\"\n"));
+        assert!(!file.read().unwrap()[0].trial);
+        assert!(file.set_trial(&["a.example"], true).unwrap());
+        assert!(file.read().unwrap()[0].trial);
+        assert!(file.set_trial(&["a.example"], false).unwrap());
+        assert!(!file.read().unwrap()[0].trial);
+        assert!(!file.set_trial(&["b.example"], true).unwrap());
+    }
+
+    #[test]
     fn muting_is_by_whole_words() {
         let muted = ["trump".to_string(), "white house".to_string()];
         assert!(is_muted("Trump's tariffs, explained", &muted));
@@ -659,12 +699,14 @@ mod tests {
                     title: None,
                     full_text: None,
                     level: Level::Normal,
+                    trial: false,
                 },
                 Entry {
                     url: "https://a.example/feed".into(),
                     title: Some("A".into()),
                     full_text: None,
                     level: Level::Normal,
+                    trial: false,
                 },
             ]
         );

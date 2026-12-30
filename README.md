@@ -148,6 +148,12 @@ A link with a muted word or phrase in its title is left out, and the count of th
 Only whole words count, in any case: `trump` leaves "A trumpet lesson" alone. A blog looked
 through by its address is shown whole.
 
+`:try <address>`, or `t` on a link in a source's list or a site in `Space e`, subscribes on
+trial. The blog is in the outline like any other for three weeks, marked with the days it has
+left. If one of its posts is opened after the first day it stays, as a subscription like the
+rest; if none is, it's unsubscribed from without a word. `:keep` on it ends the trial early, and
+`:unsubscribe` does the other. In `feeds.toml` a trial is `trial = true`.
+
 `Space e` (or `:elsewhere`) lists the sites your blogs link to, counted from the posts already
 fetched: first those more than one blog links to, then those found to have a feed, then those
 linked from posts you read. Under each is the newest post that links there. `Enter` lists what the
