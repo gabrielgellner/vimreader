@@ -9,6 +9,13 @@ use url::Url;
 
 use crate::doc;
 
+/// The article taken out of a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Article {
+    pub title: String,
+    pub html: String,
+}
+
 /// What a feed held when it was fetched.
 #[derive(Debug, Clone, Default)]
 pub struct Fetched {
@@ -156,7 +163,7 @@ impl Client {
 
     /// Fetches a post's own page and takes the article out of it, as HTML, for a feed that only
     /// carries a summary. What surrounds the article on the page is left behind.
-    pub fn article(&self, url: &str) -> Result<String, FetchError> {
+    pub fn article(&self, url: &str) -> Result<Article, FetchError> {
         let page = self
             .get(url, "text/html, */*;q=0.5", None, None)?
             .ok_or(FetchError::NoArticle(url.to_string()))?;
@@ -206,13 +213,16 @@ impl Client {
 
 /// The article in a page, by Readability's rules. `url` is the page's, which relative links are
 /// taken from.
-pub fn extract_article(html: &str, url: &str) -> Result<String, FetchError> {
+pub fn extract_article(html: &str, url: &str) -> Result<Article, FetchError> {
     let none = |error: dom_smoothie::ReadabilityError| FetchError::NoArticle(error.to_string());
     let article = dom_smoothie::Readability::new(html, Some(url), None)
         .map_err(none)?
         .parse()
         .map_err(none)?;
-    Ok(article.content.to_string())
+    Ok(Article {
+        title: article.title,
+        html: article.content.to_string(),
+    })
 }
 
 /// An address as typed, with `https://` put in front when it has no scheme.
@@ -390,7 +400,9 @@ mod tests {
              <footer>Copyright, and a newsletter form.</footer></body></html>",
             paragraph.repeat(12)
         );
-        let article = extract_article(&page, "https://a.example/posts/1").unwrap();
+        let found = extract_article(&page, "https://a.example/posts/1").unwrap();
+        assert_eq!(found.title, "A post");
+        let article = found.html;
         let text = doc::plain_text(&article);
         assert!(text.contains("long enough to count"));
         assert!(

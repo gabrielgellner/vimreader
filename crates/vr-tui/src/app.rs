@@ -14,15 +14,15 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
-use vr_core::doc::{self, Doc, Inline};
 use vr_core::fetch::{Fetched, Outcome};
 use vr_core::opml;
-use vr_core::store::{Feed, Post, PostHead, Store, StoreError};
+use vr_core::store::{Feed, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile};
 
-use crate::graphics::{self, Picture};
+use crate::graphics;
 use crate::jobs::{Done, Jobs};
-use crate::layout::{Pictures, Placed, fit, lay_out, wrap};
+use crate::layout::{Target, fit};
+use crate::reader::{Reader, Shown};
 use crate::theme;
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -39,37 +39,49 @@ const SCROLL_OFF: usize = 3;
 const SUMMARY_FEED: usize = 1500;
 
 const HELP: &[(&str, &str)] = &[
-    ("j k", "down, up"),
-    ("J K", "next, previous subscription"),
-    ("gg G", "top, bottom"),
-    ("C-d C-u", "half a page down, up"),
+    ("", "In the outline"),
+    ("j k  J K", "down, up; next, previous subscription"),
+    ("gg G  C-d C-u", "top, bottom; half a page down, up"),
     ("l Enter", "read the post, or show all of a subscription's"),
     ("h", "to the post's subscription, or fold it"),
-    ("za zo zc", "fold: toggle, open, close"),
+    ("za zo zc zO", "fold: toggle, open, close, show all posts"),
+    ("zM zR", "close every fold, open every fold"),
+    ("m  o", "mark read or not; open in the browser"),
+    ("r  /", "fetch every subscription; search, Esc to clear"),
+    ("", ""),
+    ("", "In a post"),
     (
-        "zO zM zR",
-        "show all posts, close every fold, open every fold",
+        "h j k l  w b e",
+        "the cursor: by character and line; by word",
     ),
-    ("o", "open in the browser"),
-    ("m", "mark read or not read"),
-    ("r", "fetch every subscription"),
-    ("/", "search subscriptions and titles, Esc to clear"),
+    ("0 ^ $  { }", "the line's start, first word, end; by block"),
+    ("gg G  C-d C-u", "top, bottom; half a page down, up"),
+    ("Space C-f C-b", "a page down, down, up"),
+    ("C-e C-y", "the window alone, a line down, up"),
+    ("Tab S-Tab", "the next, the previous link"),
+    ("Enter", "read the link under the cursor here"),
     (
-        "] [",
-        "in a post: the next, the previous from the same blog",
+        "gx",
+        "open the link or picture under the cursor in the browser",
     ),
+    ("C-o C-i", "back from a link, and forward again"),
+    ("] [", "the next, the previous post from the same blog"),
     (
-        "f",
-        "in a post: the full text from its page, or back to the feed's",
+        "f  o  m",
+        "full text or the feed's; the post in the browser; not read",
     ),
-    (":add <address>", "subscribe to a site or a feed"),
+    ("", ""),
+    (
+        ":add <address>",
+        "subscribe to a site or a feed, or with no address to the link",
+    ),
     (":import <file>", "subscribe to an OPML file's feeds"),
     (
         ":sync",
         "subscribe to what feeds.toml lists and isn't here yet",
     ),
     (":unsubscribe", "drop the subscription under the cursor"),
-    ("q", "back, or quit"),
+    ("q Esc", "back, or quit"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,51 +118,6 @@ enum Mode {
     Search,
 }
 
-struct Reader {
-    post: Post,
-    feed_title: String,
-    doc: Doc,
-    /// Whether the article from the post's page is shown, and not the feed's text.
-    full: bool,
-    lines: Vec<Line<'static>>,
-    /// How many of `lines` come before the post's own: its title and what's under it.
-    header: usize,
-    /// The line of the post each of its top-level blocks starts at, after the header.
-    starts: Vec<usize>,
-    /// The width `lines` were laid out for. Zero before the first drawing.
-    width: usize,
-    top: usize,
-    height: usize,
-    /// The pictures that have arrived, by address.
-    pictures: HashMap<String, Shown>,
-    /// The height the pictures were sized for, and whether one has arrived since `lines` were
-    /// laid out.
-    sized_for: usize,
-    stale: bool,
-}
-
-/// A picture of the post being read.
-struct Shown {
-    id: u32,
-    picture: Picture,
-    /// How many characters the terminal was told it covers, once it has been sent.
-    cells: Option<(usize, usize)>,
-}
-
-/// The addresses of every picture in these blocks, in order.
-fn picture_sources(blocks: &[doc::Block], sources: &mut Vec<String>) {
-    for block in blocks {
-        match block {
-            doc::Block::Image { src, .. } if !sources.contains(src) => sources.push(src.clone()),
-            doc::Block::Quote(inner) => picture_sources(inner, sources),
-            doc::Block::List { items, .. } => {
-                items.iter().for_each(|item| picture_sources(item, sources));
-            }
-            _ => {}
-        }
-    }
-}
-
 pub struct App {
     store: Store,
     jobs: Jobs,
@@ -185,6 +152,11 @@ pub struct App {
     graphics: Vec<u8>,
     /// The id the next picture is sent under.
     next_picture: u32,
+    /// The texts a link was followed from, to come back to, and those come back from.
+    back: Vec<Reader>,
+    forward: Vec<Reader>,
+    /// The id the next page reached by a link takes. They count down from -1.
+    next_page: i64,
     pub quit: bool,
     now: i64,
 }
@@ -359,6 +331,9 @@ impl App {
             cell: graphics::DEFAULT_CELL,
             graphics: Vec::new(),
             next_picture: 1,
+            back: Vec::new(),
+            forward: Vec::new(),
+            next_page: -1,
             quit: false,
             now: vr_core::now(),
         };
@@ -596,11 +571,8 @@ impl App {
                     result,
                 } => {
                     // A picture that can't be read stays as its line of words.
-                    let reading = self.reader.as_mut().filter(|r| r.post.head.id == post_id);
-                    if let (Some(reader), Ok(picture)) = (reading, result) {
-                        let id = self.next_picture;
-                        // An id is three bytes, as the colour that carries it is.
-                        self.next_picture = self.next_picture % 0xFF_FFFF + 1;
+                    let id = self.next_picture;
+                    if let (Some(reader), Ok(picture)) = (self.reader_mut(post_id), result) {
                         let shown = Shown {
                             id,
                             picture,
@@ -608,24 +580,37 @@ impl App {
                         };
                         reader.pictures.insert(src, shown);
                         reader.stale = true;
+                        // An id is three bytes, as the colour that carries it is.
+                        self.next_picture = id % 0xFF_FFFF + 1;
                     }
                 }
                 Done::Article { post_id, result } => {
                     self.fetching.remove(&post_id);
-                    let reading = self.reader.as_mut().filter(|r| r.post.head.id == post_id);
+                    let reading = self.reader.as_ref().map(|r| r.post.head.id) == Some(post_id);
                     match result {
-                        Ok(html) => {
-                            self.store.set_full(post_id, &html)?;
-                            if let Some(reader) = reading {
-                                reader.post.full_html = Some(html);
+                        Ok(article) => {
+                            if post_id > 0 {
+                                self.store.set_full(post_id, &article.html)?;
+                            }
+                            if let Some(reader) = self.reader_mut(post_id) {
+                                if !reader.is_post() && !article.title.is_empty() {
+                                    reader.post.head.title = article.title;
+                                }
+                                reader.post.full_html = Some(article.html);
                                 reader.show(true);
-                                self.status = "the full text, from the post's page".to_string();
+                            }
+                            if reading {
+                                self.status = "the full text, from its page".to_string();
                                 self.fetch_pictures();
                             }
                         }
                         Err(error) => {
                             self.no_article.insert(post_id);
-                            if reading.is_some() {
+                            if let Some(page) = self.reader_mut(post_id).filter(|r| !r.is_post()) {
+                                page.note = format!("{error}. C-o goes back.");
+                                page.stale = true;
+                            }
+                            if reading {
                                 self.status = error;
                             }
                         }
@@ -686,28 +671,14 @@ impl App {
                 feed_title = view.feed.title.clone();
             }
         }
-        let full = post.full_html.is_some();
-        let html = post.full_html.as_deref().unwrap_or(&post.html);
-        let doc = doc::parse(html, post.head.url.as_deref());
         // A feed of summaries: the article is on the post's page.
-        let summary = !full
+        let summary = post.full_html.is_none()
             && !self.no_article.contains(&id)
             && self.store.longest_text(post.head.feed_id)? < SUMMARY_FEED;
-        self.reader = Some(Reader {
-            post,
-            feed_title,
-            doc,
-            full,
-            lines: Vec::new(),
-            header: 0,
-            starts: Vec::new(),
-            width: 0,
-            top: 0,
-            height: 0,
-            pictures: HashMap::new(),
-            sized_for: 0,
-            stale: false,
-        });
+        let mut about = vec![feed_title.clone()];
+        about.extend(post.author.clone().filter(|author| *author != feed_title));
+        about.push(date(post.head.published));
+        self.reader = Some(Reader::new(post, feed_title, about.join(" · ")));
         self.fetch_pictures();
         if summary {
             self.fetch_full();
@@ -718,8 +689,7 @@ impl App {
     /// Fetches the pictures of the text being shown that haven't arrived, in the background.
     fn fetch_pictures(&mut self) {
         let Some(reader) = &self.reader else { return };
-        let mut sources = Vec::new();
-        picture_sources(&reader.doc.blocks, &mut sources);
+        let mut sources = reader.picture_sources();
         sources.retain(|src| !reader.pictures.contains_key(src));
         if !sources.is_empty() {
             // No larger than the column is wide, nor much taller than a window.
@@ -785,27 +755,107 @@ impl App {
 
     /// Leaves the post, remembering how far down it was read, and puts the outline's cursor on it.
     fn close_reader(&mut self) -> Result<()> {
-        let Some(reader) = self.reader.take() else {
-            return Ok(());
-        };
-        let id = reader.post.head.id;
-        if reader.width > 0 {
-            self.store.set_position(id, reader.position())?;
+        let stacked: Vec<Reader> = self.back.drain(..).chain(self.forward.drain(..)).collect();
+        let mut under = None;
+        for reader in stacked.into_iter().chain(self.reader.take()) {
+            if reader.is_post() {
+                if reader.width > 0 {
+                    self.store
+                        .set_position(reader.post.head.id, reader.position())?;
+                }
+                // The post it all started from is the first here.
+                under = under.or(Some(Under::Post(reader.post.head.id)));
+            }
+            Self::forget_pictures(&mut self.graphics, &reader);
         }
+        if under.is_some() {
+            self.rebuild(under);
+        }
+        Ok(())
+    }
+
+    /// Has the terminal forget a text's pictures.
+    fn forget_pictures(out: &mut Vec<u8>, reader: &Reader) {
         for shown in reader
             .pictures
             .values()
             .filter(|shown| shown.cells.is_some())
         {
-            let _ = graphics::forget(&mut self.graphics, shown.id);
+            let _ = graphics::forget(out, shown.id);
         }
-        self.rebuild(Some(Under::Post(id)));
+    }
+
+    /// The text being read, or one a link was followed from or come back from, by its id.
+    fn reader_mut(&mut self, id: i64) -> Option<&mut Reader> {
+        self.reader
+            .iter_mut()
+            .chain(&mut self.back)
+            .chain(&mut self.forward)
+            .find(|reader| reader.post.head.id == id)
+    }
+
+    /// Follows a link: the page's article is fetched and read here, and what was being read is
+    /// kept to come back to.
+    fn open_page(&mut self, url: String) {
+        let id = self.next_page;
+        self.next_page -= 1;
+        let page = Reader::linked(id, url.clone(), host_of(&url));
+        if let Some(from) = self.reader.replace(page) {
+            self.back.push(from);
+        }
+        // Forward is from the text that was left, and this is a new way on from it.
+        for reader in self.forward.drain(..) {
+            Self::forget_pictures(&mut self.graphics, &reader);
+        }
+        self.status = format!("fetching {url}");
+        self.fetching.insert(id);
+        self.jobs.article(id, url);
+    }
+
+    /// Back to the text a link was followed from, or out to the outline from the first.
+    fn go_back(&mut self) -> Result<()> {
+        let Some(mut before) = self.back.pop() else {
+            return self.close_reader();
+        };
+        // Its pictures are still with the terminal, and the window may have changed.
+        before.stale = true;
+        if let Some(from) = self.reader.replace(before) {
+            self.forward.push(from);
+        }
         Ok(())
+    }
+
+    /// Forward again to the text come back from.
+    fn go_forward(&mut self) {
+        match self.forward.pop() {
+            Some(mut after) => {
+                after.stale = true;
+                if let Some(from) = self.reader.replace(after) {
+                    self.back.push(from);
+                }
+            }
+            None => self.status = "nothing to go forward to".to_string(),
+        }
+    }
+
+    /// Opens what the cursor is on in the browser: a link's page, or a picture.
+    fn browse_target(&mut self) {
+        let url = self
+            .reader
+            .as_ref()
+            .and_then(|reader| match reader.target()? {
+                Target::Link(link) => reader.link(*link).map(str::to_string),
+                Target::Picture(src) => Some(src.clone()),
+            });
+        match url {
+            Some(url) => self.browse(Some(url)),
+            None => self.status = "no link or picture under the cursor".to_string(),
+        }
     }
 
     /// The post after this one in its subscription's list, or the one before.
     fn open_neighbour(&mut self, forward: bool) -> Result<()> {
-        let Some(reader) = &self.reader else {
+        let Some(reader) = self.back.first().or(self.reader.as_ref()) else {
             return Ok(());
         };
         let id = reader.post.head.id;
@@ -971,28 +1021,63 @@ impl App {
         };
         let page = reader.height.max(2) as isize;
         match (prefix, code) {
-            (Some('g'), KeyCode::Char('g')) => reader.top = 0,
+            (Some('g'), KeyCode::Char('g')) => reader.go_top(),
+            (Some('g'), KeyCode::Char('x')) => self.browse_target(),
             (Some(_), _) => {}
-            (None, KeyCode::Char('d')) if control => reader.scroll(page / 2),
-            (None, KeyCode::Char('u')) if control => reader.scroll(-page / 2),
-            (None, KeyCode::Char('f')) if control => reader.scroll(page - 1),
-            (None, KeyCode::Char('b')) if control => reader.scroll(1 - page),
+            (None, KeyCode::Char('d')) if control => reader.page(page / 2),
+            (None, KeyCode::Char('u')) if control => reader.page(-page / 2),
+            (None, KeyCode::Char('f')) if control => reader.page(page - 1),
+            (None, KeyCode::Char('b')) if control => reader.page(1 - page),
+            (None, KeyCode::Char('e')) if control => reader.scroll(1),
+            (None, KeyCode::Char('y')) if control => reader.scroll(-1),
+            (None, KeyCode::Char('o')) if control => self.go_back()?,
+            (None, KeyCode::Char('i')) if control => self.go_forward(),
             (None, _) if control => {}
             (None, KeyCode::Char('g')) => self.prefix = Some('g'),
-            (None, KeyCode::Char('j') | KeyCode::Down) => reader.scroll(1),
-            (None, KeyCode::Char('k') | KeyCode::Up) => reader.scroll(-1),
-            (None, KeyCode::Char(' ') | KeyCode::PageDown) => reader.scroll(page - 1),
-            (None, KeyCode::PageUp) => reader.scroll(1 - page),
-            (None, KeyCode::Char('G')) => reader.scroll(isize::MAX / 2),
+            (None, KeyCode::Char('j') | KeyCode::Down) => reader.move_lines(1),
+            (None, KeyCode::Char('k') | KeyCode::Up) => reader.move_lines(-1),
+            (None, KeyCode::Char('l') | KeyCode::Right) => reader.move_columns(1),
+            (None, KeyCode::Char('h') | KeyCode::Left) => reader.move_columns(-1),
+            (None, KeyCode::Char('w' | 'W')) => reader.word_forward(),
+            (None, KeyCode::Char('b' | 'B')) => reader.word_back(),
+            (None, KeyCode::Char('e' | 'E')) => reader.word_end(),
+            (None, KeyCode::Char('0') | KeyCode::Home) => reader.line_start(),
+            (None, KeyCode::Char('^')) => reader.first_word(),
+            (None, KeyCode::Char('$') | KeyCode::End) => reader.line_end(),
+            (None, KeyCode::Char('}')) => reader.paragraph(true),
+            (None, KeyCode::Char('{')) => reader.paragraph(false),
+            (None, KeyCode::Char(' ') | KeyCode::PageDown) => reader.page(page - 1),
+            (None, KeyCode::PageUp) => reader.page(1 - page),
+            (None, KeyCode::Char('G')) => reader.go_bottom(),
+            (None, KeyCode::Tab) => {
+                if !reader.next_mark(true) {
+                    self.status = "no link after this".to_string();
+                }
+            }
+            (None, KeyCode::BackTab) => {
+                if !reader.next_mark(false) {
+                    self.status = "no link before this".to_string();
+                }
+            }
+            (None, KeyCode::Enter) => match reader.target() {
+                Some(Target::Link(link)) => {
+                    if let Some(url) = reader.link(*link).map(str::to_string) {
+                        self.open_page(url);
+                    }
+                }
+                Some(Target::Picture(_)) => self.browse_target(),
+                None => self.status = "no link under the cursor".to_string(),
+            },
             (None, KeyCode::Char(']')) => self.open_neighbour(true)?,
             (None, KeyCode::Char('[')) => self.open_neighbour(false)?,
+            (None, KeyCode::Char('f')) if !reader.is_post() => {}
             (None, KeyCode::Char('f')) => {
                 if reader.full {
                     reader.show(false);
                     self.status = "the feed's text".to_string();
                 } else if reader.post.full_html.is_some() {
                     reader.show(true);
-                    self.status = "the full text, from the post's page".to_string();
+                    self.status = "the full text, from its page".to_string();
                 } else {
                     self.fetch_full();
                 }
@@ -1002,7 +1087,7 @@ impl App {
                 let url = reader.post.head.url.clone();
                 self.browse(url);
             }
-            (None, KeyCode::Char('m')) => {
+            (None, KeyCode::Char('m')) if reader.is_post() => {
                 // Not read after all: back to the outline with the post as it was.
                 let id = reader.post.head.id;
                 self.store.set_read(id, false)?;
@@ -1014,12 +1099,7 @@ impl App {
                 }
                 self.close_reader()?;
             }
-            (
-                None,
-                KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left | KeyCode::Backspace,
-            ) => {
-                self.close_reader()?;
-            }
+            (None, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Backspace) => self.go_back()?,
             _ => {}
         }
         Ok(())
@@ -1082,10 +1162,26 @@ impl App {
             "r" | "refresh" => self.refresh(),
             "sync" if self.feeds_file.is_none() => self.status = "no feeds.toml".to_string(),
             "sync" => self.sync()?,
-            "add" if argument.is_empty() => self.status = "add what? :add <address>".to_string(),
             "add" => {
-                self.status = format!("looking for a feed at {argument}");
-                self.jobs.find(argument.to_string());
+                // With no address: the link under the cursor, or the page a link led to.
+                let here = self
+                    .reader
+                    .as_ref()
+                    .and_then(|reader| match reader.target() {
+                        Some(Target::Link(link)) => reader.link(*link).map(str::to_string),
+                        _ if !reader.is_post() => reader.post.head.url.clone(),
+                        _ => None,
+                    });
+                let address = Some(argument.to_string())
+                    .filter(|a| !a.is_empty())
+                    .or(here);
+                match address {
+                    Some(address) => {
+                        self.status = format!("looking for a feed at {address}");
+                        self.jobs.find(address);
+                    }
+                    None => self.status = "add what? :add <address>".to_string(),
+                }
             }
             "import" => {
                 let home = std::env::var("HOME").unwrap_or_default();
@@ -1100,6 +1196,9 @@ impl App {
                     }
                     Err(error) => self.status = error.to_string(),
                 }
+            }
+            "unsubscribe" if self.reader.is_some() => {
+                self.status = "unsubscribe from the outline".to_string();
             }
             "unsubscribe" => match self.feed_under() {
                 Some(feed) => {
@@ -1226,14 +1325,11 @@ impl App {
             return;
         };
         let Some(reader) = &self.reader else { return };
-        let lines: Vec<Line> = reader
-            .lines
-            .iter()
-            .skip(reader.top)
-            .take(reader.height)
-            .cloned()
-            .collect();
-        frame.render_widget(Paragraph::new(lines), column);
+        frame.render_widget(Paragraph::new(reader.visible()), column);
+        if let Some((across, down)) = reader.cursor_in_window() {
+            let across = across.min(column.width.saturating_sub(1));
+            frame.set_cursor_position(Position::new(column.x + across, column.y + down));
+        }
     }
 
     fn draw_bottom(&self, frame: &mut Frame, area: Rect) {
@@ -1242,6 +1338,13 @@ impl App {
             Mode::Search => (format!("/{}", self.filter), true),
             Mode::Normal if !self.status.is_empty() => (self.status.clone(), false),
             Mode::Normal => match &self.reader {
+                // Where the link under the cursor goes, as a browser shows it.
+                Some(reader) if matches!(reader.target(), Some(Target::Link(_))) => {
+                    let Some(Target::Link(link)) = reader.target() else {
+                        unreachable!("matched above")
+                    };
+                    (reader.link(*link).unwrap_or_default().to_string(), false)
+                }
                 Some(reader) => (
                     format!("{} — {}", reader.feed_title, reader.post.head.title),
                     false,
@@ -1269,178 +1372,6 @@ impl App {
             let x = area.x + 1 + (left.width() as u16).min(room as u16);
             frame.set_cursor_position(Position::new(x, area.y));
         }
-    }
-}
-
-impl Reader {
-    /// Wraps the post for a width, and sizes its pictures for the window, if something has
-    /// changed since it last was, keeping the place: the one it was left at last time on the
-    /// first drawing, and the one on screen after that. A picture not yet sent at its size is
-    /// written to `out`.
-    fn lay_out(&mut self, width: usize, cell: (u32, u32), out: &mut Vec<u8>) {
-        if self.width == width && self.sized_for == self.height && !self.stale {
-            return;
-        }
-        let place = if self.width == 0 {
-            // The place it was left at last time, as so many millionths through its block.
-            let kept = self.post.position.max(0.0);
-            (
-                kept.floor() as usize,
-                (kept.fract() * 1e6) as usize,
-                1_000_000,
-            )
-        } else {
-            self.place()
-        };
-        // A picture is at most as wide as the text and two thirds of the window tall.
-        let most = (width, (self.height * 2 / 3).max(4));
-        let mut pictures = Pictures::new();
-        for (src, shown) in &mut self.pictures {
-            let (columns, rows) =
-                graphics::cells((shown.picture.width, shown.picture.height), cell, most);
-            if shown.cells != Some((columns, rows)) {
-                if shown.cells.is_some() {
-                    let _ = graphics::forget(out, shown.id);
-                }
-                let _ = graphics::transmit(out, shown.id, &shown.picture.png, (columns, rows));
-                shown.cells = Some((columns, rows));
-            }
-            let placed = Placed {
-                id: shown.id,
-                columns,
-                rows,
-            };
-            pictures.insert(src.clone(), placed);
-        }
-        let title = Inline {
-            text: self.post.head.title.clone(),
-            style: Default::default(),
-            link: None,
-        };
-        let mut lines: Vec<Line<'static>> = wrap(&[title], width, theme::heading())
-            .into_iter()
-            .map(Line::from)
-            .collect();
-        let mut about = vec![self.feed_title.clone()];
-        about.extend(
-            self.post
-                .author
-                .clone()
-                .filter(|author| *author != self.feed_title),
-        );
-        about.push(date(self.post.head.published));
-        let about = Inline {
-            text: about.join(" · "),
-            style: Default::default(),
-            link: None,
-        };
-        lines.extend(
-            wrap(&[about], width, theme::faint())
-                .into_iter()
-                .map(Line::from),
-        );
-        lines.push(Line::raw(""));
-        if self.doc.blocks.is_empty() {
-            lines.push(Line::styled(
-                "The feed has no text for this post. o opens it in the browser.",
-                theme::faint(),
-            ));
-        }
-        let laid = lay_out(&self.doc, width, &pictures);
-        self.header = lines.len();
-        self.starts = laid.starts;
-        lines.extend(laid.lines);
-        self.lines = lines;
-        self.width = width;
-        self.sized_for = self.height;
-        self.stale = false;
-        self.top = self.line_of(place);
-    }
-
-    /// The lines of the post's block with this number: where it starts, after the header, and
-    /// how many it has.
-    fn block_lines(&self, block: usize) -> (usize, usize) {
-        let start = self.starts.get(block).copied().unwrap_or(0);
-        let end = self
-            .starts
-            .get(block + 1)
-            .copied()
-            .unwrap_or(self.lines.len() - self.header);
-        (start, end.saturating_sub(start).max(1))
-    }
-
-    /// The window's top as a place in the post: the number of the block it's in, how many lines
-    /// into the block, and how many lines the block has, counting the blank one after it.
-    fn place(&self) -> (usize, usize, usize) {
-        let Some(line) = self.top.checked_sub(self.header) else {
-            return (0, 0, 1);
-        };
-        let block = self
-            .starts
-            .partition_point(|&start| start <= line)
-            .saturating_sub(1);
-        let (start, length) = self.block_lines(block);
-        (block, line.saturating_sub(start).min(length - 1), length)
-    }
-
-    /// The line a place in the post is on now. In a block that has changed its length, by a
-    /// picture arriving or the window's width changing, the place is as far through as it was,
-    /// and the block's last line stays its last.
-    fn line_of(&self, (block, offset, length): (usize, usize, usize)) -> usize {
-        if self.starts.is_empty() || (block, offset) == (0, 0) {
-            return 0;
-        }
-        let block = block.min(self.starts.len() - 1);
-        let (start, now) = self.block_lines(block);
-        let into = if now == length {
-            offset
-        } else if offset + 1 == length {
-            now - 1
-        } else {
-            (offset as f64 / length as f64 * now as f64).round() as usize
-        };
-        self.header + start + into.min(now - 1)
-    }
-
-    /// Shows the article from the post's page, or the feed's text, from its top.
-    fn show(&mut self, full: bool) {
-        let html = match &self.post.full_html {
-            Some(html) if full => html,
-            _ => &self.post.html,
-        };
-        self.doc = doc::parse(html, self.post.head.url.as_deref());
-        self.full = full && self.post.full_html.is_some();
-        // The place in one text says nothing of the place in the other.
-        self.post.position = 0.0;
-        self.width = 0;
-        self.top = 0;
-        self.stale = true;
-    }
-
-    fn last_top(&self) -> usize {
-        self.lines.len().saturating_sub(self.height.max(1))
-    }
-
-    fn scroll(&mut self, by: isize) {
-        self.top = self.top.saturating_add_signed(by).min(self.last_top());
-    }
-
-    /// The place to come back to: the number of the block at the window's top, and in the
-    /// fraction how far through it. A post read to its end starts again from the top.
-    fn position(&self) -> f64 {
-        if self.lines.is_empty() || self.top >= self.last_top() {
-            return 0.0;
-        }
-        let (block, offset, length) = self.place();
-        block as f64 + (offset as f64 / length as f64).min(0.999)
-    }
-
-    /// How much of the post is above the window's bottom.
-    fn progress(&self) -> f64 {
-        if self.lines.is_empty() {
-            return 1.0;
-        }
-        ((self.top + self.height) as f64 / self.lines.len() as f64).min(1.0)
     }
 }
 
@@ -1625,9 +1556,15 @@ mod tests {
         keys(&mut app, "l");
         let again = screen(&mut app);
         assert_eq!(
-            again[0].trim(),
+            again[3].trim(),
             "Paragraph 4",
             "back where it was left: {again:?}"
+        );
+        let reader = app.reader.as_ref().unwrap();
+        assert_eq!(
+            reader.cursor_in_window(),
+            Some((0, 3)),
+            "with the cursor on the line"
         );
         keys(&mut app, "m");
         assert!(
@@ -1726,7 +1663,10 @@ mod tests {
         );
 
         // The page comes back, as the fetching thread would send it.
-        let article = "<p>The whole article.</p>".to_string();
+        let article = vr_core::fetch::Article {
+            title: "A teaser, in full".into(),
+            html: "<p>The whole article.</p>".into(),
+        };
         app.jobs
             .done_sender()
             .send(Done::Article {
@@ -1784,10 +1724,10 @@ mod tests {
         assert!(app.take_graphics().is_empty());
 
         // Scrolled down a little, the picture arrives above the window's top.
-        keys(&mut app, "jjjjjj");
+        keys(&mut app, "jjjjjjjjjjjjjj");
         let top = screen(&mut app)[0].clone();
         let id = app.feeds[0].posts[0].id;
-        let picture = Picture {
+        let picture = graphics::Picture {
             png: vec![1, 2, 3],
             width: 100,
             height: 60,
@@ -1825,6 +1765,118 @@ mod tests {
 
         keys(&mut app, "q");
         assert_eq!(app.take_graphics(), b"\x1b_Ga=d,d=I,i=1,q=2;\x1b\\");
+    }
+
+    fn ctrl(app: &mut App, key: char) {
+        app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL))
+            .unwrap();
+    }
+
+    /// A post with two links, and the app reading it.
+    fn reading_links() -> App {
+        let mut store = Store::in_memory().unwrap();
+        let html = "<p>See <a href='https://one.example/a'>the first one</a> and \
+                    <a href='/second'>another</a>, then stop.</p><p>Nothing here.</p>";
+        let fetched = Fetched {
+            title: Some("Linker".into()),
+            posts: vec![post("l1", "Links", 1, html)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://linker.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        keys(&mut app, "jl");
+        screen(&mut app);
+        app
+    }
+
+    #[test]
+    fn the_cursor_moves_as_in_vim() {
+        let mut app = reading_links();
+        let at = |app: &App| app.reader.as_ref().unwrap().cursor;
+        // The title, whose it is, a blank line, then the text.
+        keys(&mut app, "jjj");
+        assert_eq!(at(&app), (3, 0));
+        keys(&mut app, "w");
+        assert_eq!(at(&app), (3, 4), "the next word");
+        keys(&mut app, "e");
+        assert_eq!(at(&app), (3, 6), "its end");
+        keys(&mut app, "b0$");
+        assert_eq!(at(&app).1, 34, "the line's last character");
+        keys(&mut app, "j");
+        assert_eq!(at(&app), (4, 4), "the next line's end, as it's shorter");
+        keys(&mut app, "k^lh");
+        assert_eq!(at(&app), (3, 0));
+        keys(&mut app, "}");
+        assert_eq!(at(&app), (5, 0), "the gap after the block");
+        keys(&mut app, "G");
+        assert_eq!(at(&app), (6, 0));
+        keys(&mut app, "gg");
+        assert_eq!(at(&app), (0, 0));
+    }
+
+    #[test]
+    fn a_link_is_reached_followed_and_come_back_from() {
+        let mut app = reading_links();
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.reader.as_ref().unwrap().cursor, (3, 4));
+        let bottom = screen(&mut app).pop().unwrap();
+        assert!(bottom.contains("https://one.example/a"), "{bottom}");
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        let bottom = screen(&mut app).pop().unwrap();
+        assert!(
+            bottom.contains("https://example.com/second"),
+            "from the post's address: {bottom}"
+        );
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.status, "no link after this");
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.reader.as_ref().unwrap().cursor, (3, 4));
+
+        keys(&mut app, "\n");
+        assert_eq!(app.status, "fetching https://one.example/a");
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|line| line.contains("Fetching the page"))
+        );
+        let article = vr_core::fetch::Article {
+            title: "The first one".into(),
+            html: "<p>What the link led to.</p>".into(),
+        };
+        let done = Done::Article {
+            post_id: -1,
+            result: Ok(article),
+        };
+        app.jobs.done_sender().send(done).unwrap();
+        app.tick().unwrap();
+        let page = screen(&mut app);
+        assert_eq!(page[0].trim(), "The first one");
+        assert!(
+            page.iter()
+                .any(|line| line.contains("What the link led to."))
+        );
+
+        ctrl(&mut app, 'o');
+        assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Links");
+        assert_eq!(
+            app.reader.as_ref().unwrap().cursor,
+            (3, 4),
+            "where it was left"
+        );
+        ctrl(&mut app, 'i');
+        assert_eq!(
+            app.reader.as_ref().unwrap().post.head.title,
+            "The first one"
+        );
+        keys(&mut app, "q");
+        assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Links");
+        keys(&mut app, "q");
+        assert!(app.reader.is_none() && app.forward.is_empty());
+        assert_eq!(app.rows[app.cursor], Row::Post(0, 0));
     }
 
     #[test]
