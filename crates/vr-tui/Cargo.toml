@@ -8,8 +8,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 ratatui = "0.30.2"
+resvg = "0.51.0"
 thiserror = "2.0.27"
 unicode-width = "0.2.3"
 vr-core.workspace = true

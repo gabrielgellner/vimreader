@@ -1,5 +1,7 @@
 //! The terminal: checking it's one the program runs in, then reading keys and drawing until quit.
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -7,6 +9,7 @@ use ratatui::crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{execute, terminal};
+use ratatui::layout::Rect;
 use vr_core::store::{Store, StoreError};
 use vr_core::subs::FeedsFile;
 
@@ -29,15 +32,27 @@ pub enum RunError {
 /// How long the loop waits for a key before looking for finished fetches.
 const TICK: Duration = Duration::from_millis(100);
 
-pub fn run(store: Store, feeds_file: FeedsFile) -> Result<(), RunError> {
+/// A character's size in pixels, when the terminal says.
+fn cell_size() -> Option<(u32, u32)> {
+    let size = terminal::window_size().ok()?;
+    (size.columns > 0 && size.rows > 0 && size.width > 0 && size.height > 0).then(|| {
+        (
+            u32::from(size.width / size.columns),
+            u32::from(size.height / size.rows),
+        )
+    })
+}
+
+pub fn run(store: Store, feeds_file: FeedsFile, cache: PathBuf) -> Result<(), RunError> {
     if !terminal::supports_keyboard_enhancement().unwrap_or(false) {
         return Err(RunError::Terminal);
     }
-    let mut app = App::new(store, Jobs::new())?.with_feeds_file(feeds_file);
+    let mut app = App::new(store, Jobs::new().with_cache(cache))?.with_feeds_file(feeds_file);
     app.refresh();
     app.sync()?;
 
     let mut terminal = ratatui::init();
+    app.set_cell(cell_size().unwrap_or_default());
     execute!(
         std::io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -46,6 +61,15 @@ pub fn run(store: Store, feeds_file: FeedsFile) -> Result<(), RunError> {
         let mut dirty = true;
         while !app.quit {
             if dirty {
+                // A picture has to be with the terminal before the placeholders that show it.
+                let size = terminal.size()?;
+                app.prepare(Rect::new(0, 0, size.width, size.height));
+                let graphics = app.take_graphics();
+                if !graphics.is_empty() {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(&graphics)?;
+                    out.flush()?;
+                }
                 terminal.draw(|frame| app.draw(frame))?;
                 dirty = false;
             }
@@ -53,6 +77,7 @@ pub fn run(store: Store, feeds_file: FeedsFile) -> Result<(), RunError> {
                 while event::poll(Duration::ZERO)? {
                     match event::read()? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key)?,
+                        Event::Resize(..) => app.set_cell(cell_size().unwrap_or_default()),
                         _ => {}
                     }
                     dirty = true;

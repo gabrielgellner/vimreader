@@ -20,8 +20,9 @@ use vr_core::opml;
 use vr_core::store::{Feed, Post, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile};
 
+use crate::graphics::{self, Picture};
 use crate::jobs::{Done, Jobs};
-use crate::layout::{fit, lay_out, wrap};
+use crate::layout::{Pictures, Placed, fit, lay_out, wrap};
 use crate::theme;
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -112,10 +113,42 @@ struct Reader {
     /// Whether the article from the post's page is shown, and not the feed's text.
     full: bool,
     lines: Vec<Line<'static>>,
+    /// How many of `lines` come before the post's own: its title and what's under it.
+    header: usize,
+    /// The line of the post each of its top-level blocks starts at, after the header.
+    starts: Vec<usize>,
     /// The width `lines` were laid out for. Zero before the first drawing.
     width: usize,
     top: usize,
     height: usize,
+    /// The pictures that have arrived, by address.
+    pictures: HashMap<String, Shown>,
+    /// The height the pictures were sized for, and whether one has arrived since `lines` were
+    /// laid out.
+    sized_for: usize,
+    stale: bool,
+}
+
+/// A picture of the post being read.
+struct Shown {
+    id: u32,
+    picture: Picture,
+    /// How many characters the terminal was told it covers, once it has been sent.
+    cells: Option<(usize, usize)>,
+}
+
+/// The addresses of every picture in these blocks, in order.
+fn picture_sources(blocks: &[doc::Block], sources: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            doc::Block::Image { src, .. } if !sources.contains(src) => sources.push(src.clone()),
+            doc::Block::Quote(inner) => picture_sources(inner, sources),
+            doc::Block::List { items, .. } => {
+                items.iter().for_each(|item| picture_sources(item, sources));
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct App {
@@ -146,6 +179,12 @@ pub struct App {
     /// The posts whose pages are being fetched, and those whose pages gave no article.
     fetching: std::collections::HashSet<i64>,
     no_article: std::collections::HashSet<i64>,
+    /// A character's size in pixels, which pictures are sized by.
+    cell: (u32, u32),
+    /// Commands for the terminal's graphics, to be written before the next drawing.
+    graphics: Vec<u8>,
+    /// The id the next picture is sent under.
+    next_picture: u32,
     pub quit: bool,
     now: i64,
 }
@@ -317,6 +356,9 @@ impl App {
             not_found: Vec::new(),
             fetching: Default::default(),
             no_article: Default::default(),
+            cell: graphics::DEFAULT_CELL,
+            graphics: Vec::new(),
+            next_picture: 1,
             quit: false,
             now: vr_core::now(),
         };
@@ -548,6 +590,26 @@ impl App {
                         };
                     }
                 }
+                Done::Picture {
+                    post_id,
+                    src,
+                    result,
+                } => {
+                    // A picture that can't be read stays as its line of words.
+                    let reading = self.reader.as_mut().filter(|r| r.post.head.id == post_id);
+                    if let (Some(reader), Ok(picture)) = (reading, result) {
+                        let id = self.next_picture;
+                        // An id is three bytes, as the colour that carries it is.
+                        self.next_picture = self.next_picture % 0xFF_FFFF + 1;
+                        let shown = Shown {
+                            id,
+                            picture,
+                            cells: None,
+                        };
+                        reader.pictures.insert(src, shown);
+                        reader.stale = true;
+                    }
+                }
                 Done::Article { post_id, result } => {
                     self.fetching.remove(&post_id);
                     let reading = self.reader.as_mut().filter(|r| r.post.head.id == post_id);
@@ -558,6 +620,7 @@ impl App {
                                 reader.post.full_html = Some(html);
                                 reader.show(true);
                                 self.status = "the full text, from the post's page".to_string();
+                                self.fetch_pictures();
                             }
                         }
                         Err(error) => {
@@ -636,14 +699,73 @@ impl App {
             doc,
             full,
             lines: Vec::new(),
+            header: 0,
+            starts: Vec::new(),
             width: 0,
             top: 0,
             height: 0,
+            pictures: HashMap::new(),
+            sized_for: 0,
+            stale: false,
         });
+        self.fetch_pictures();
         if summary {
             self.fetch_full();
         }
         Ok(())
+    }
+
+    /// Fetches the pictures of the text being shown that haven't arrived, in the background.
+    fn fetch_pictures(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let mut sources = Vec::new();
+        picture_sources(&reader.doc.blocks, &mut sources);
+        sources.retain(|src| !reader.pictures.contains_key(src));
+        if !sources.is_empty() {
+            // No larger than the column is wide, nor much taller than a window.
+            let most = (u32::from(TEXT_WIDTH) * self.cell.0, 60 * self.cell.1);
+            self.jobs.pictures(reader.post.head.id, sources, most);
+        }
+    }
+
+    /// A character's size in pixels, as the terminal gives it.
+    pub fn set_cell(&mut self, cell: (u32, u32)) {
+        if cell.0 > 0 && cell.1 > 0 && cell != self.cell {
+            self.cell = cell;
+            if let Some(reader) = &mut self.reader {
+                reader.stale = true;
+            }
+        }
+    }
+
+    /// Lays out what's about to be drawn in a window of this size, so the pictures it needs can
+    /// be sent ahead of the placeholders that show them.
+    pub fn prepare(&mut self, area: Rect) {
+        let [body, _] = Self::split(area);
+        self.lay_out_reader(body);
+    }
+
+    /// The commands for the terminal's graphics since the last call, to write before drawing.
+    pub fn take_graphics(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.graphics)
+    }
+
+    fn split(area: Rect) -> [Rect; 2] {
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area)
+    }
+
+    /// Lays the post being read out for the body of the window, and returns its column.
+    fn lay_out_reader(&mut self, body: Rect) -> Option<Rect> {
+        let reader = self.reader.as_mut()?;
+        let width = body.width.saturating_sub(4).min(TEXT_WIDTH);
+        reader.height = body.height as usize;
+        reader.lay_out(width as usize, self.cell, &mut self.graphics);
+        reader.scroll(0);
+        Some(Rect {
+            x: body.x + (body.width - width) / 2,
+            width,
+            ..body
+        })
     }
 
     /// Fetches the article from the page of the post being read, in the background.
@@ -669,6 +791,13 @@ impl App {
         let id = reader.post.head.id;
         if reader.width > 0 {
             self.store.set_position(id, reader.position())?;
+        }
+        for shown in reader
+            .pictures
+            .values()
+            .filter(|shown| shown.cells.is_some())
+        {
+            let _ = graphics::forget(&mut self.graphics, shown.id);
         }
         self.rebuild(Some(Under::Post(id)));
         Ok(())
@@ -867,6 +996,7 @@ impl App {
                 } else {
                     self.fetch_full();
                 }
+                self.fetch_pictures();
             }
             (None, KeyCode::Char('o')) => {
                 let url = reader.post.head.url.clone();
@@ -998,8 +1128,7 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         frame.render_widget(Block::new().style(theme::base()), frame.area());
-        let [body, bottom] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        let [body, bottom] = Self::split(frame.area());
         if self.reader.is_some() {
             self.draw_reader(frame, body);
         } else {
@@ -1093,18 +1222,10 @@ impl App {
     }
 
     fn draw_reader(&mut self, frame: &mut Frame, area: Rect) {
-        let Some(reader) = &mut self.reader else {
+        let Some(column) = self.lay_out_reader(area) else {
             return;
         };
-        let width = area.width.saturating_sub(4).min(TEXT_WIDTH);
-        reader.height = area.height as usize;
-        reader.lay_out(width as usize);
-        reader.scroll(0);
-        let column = Rect {
-            x: area.x + (area.width - width) / 2,
-            width,
-            ..area
-        };
+        let Some(reader) = &self.reader else { return };
         let lines: Vec<Line> = reader
             .lines
             .iter()
@@ -1152,17 +1273,45 @@ impl App {
 }
 
 impl Reader {
-    /// Wraps the post for a width, if it isn't already, keeping the place: the one it was left
-    /// at last time on the first drawing, and the one on screen after that.
-    fn lay_out(&mut self, width: usize) {
-        if self.width == width {
+    /// Wraps the post for a width, and sizes its pictures for the window, if something has
+    /// changed since it last was, keeping the place: the one it was left at last time on the
+    /// first drawing, and the one on screen after that. A picture not yet sent at its size is
+    /// written to `out`.
+    fn lay_out(&mut self, width: usize, cell: (u32, u32), out: &mut Vec<u8>) {
+        if self.width == width && self.sized_for == self.height && !self.stale {
             return;
         }
         let place = if self.width == 0 {
-            self.post.position
+            // The place it was left at last time, as so many millionths through its block.
+            let kept = self.post.position.max(0.0);
+            (
+                kept.floor() as usize,
+                (kept.fract() * 1e6) as usize,
+                1_000_000,
+            )
         } else {
-            self.position()
+            self.place()
         };
+        // A picture is at most as wide as the text and two thirds of the window tall.
+        let most = (width, (self.height * 2 / 3).max(4));
+        let mut pictures = Pictures::new();
+        for (src, shown) in &mut self.pictures {
+            let (columns, rows) =
+                graphics::cells((shown.picture.width, shown.picture.height), cell, most);
+            if shown.cells != Some((columns, rows)) {
+                if shown.cells.is_some() {
+                    let _ = graphics::forget(out, shown.id);
+                }
+                let _ = graphics::transmit(out, shown.id, &shown.picture.png, (columns, rows));
+                shown.cells = Some((columns, rows));
+            }
+            let placed = Placed {
+                id: shown.id,
+                columns,
+                rows,
+            };
+            pictures.insert(src.clone(), placed);
+        }
         let title = Inline {
             text: self.post.head.title.clone(),
             style: Default::default(),
@@ -1197,10 +1346,60 @@ impl Reader {
                 theme::faint(),
             ));
         }
-        lines.extend(lay_out(&self.doc, width));
+        let laid = lay_out(&self.doc, width, &pictures);
+        self.header = lines.len();
+        self.starts = laid.starts;
+        lines.extend(laid.lines);
         self.lines = lines;
         self.width = width;
-        self.top = (place * self.lines.len() as f64).round() as usize;
+        self.sized_for = self.height;
+        self.stale = false;
+        self.top = self.line_of(place);
+    }
+
+    /// The lines of the post's block with this number: where it starts, after the header, and
+    /// how many it has.
+    fn block_lines(&self, block: usize) -> (usize, usize) {
+        let start = self.starts.get(block).copied().unwrap_or(0);
+        let end = self
+            .starts
+            .get(block + 1)
+            .copied()
+            .unwrap_or(self.lines.len() - self.header);
+        (start, end.saturating_sub(start).max(1))
+    }
+
+    /// The window's top as a place in the post: the number of the block it's in, how many lines
+    /// into the block, and how many lines the block has, counting the blank one after it.
+    fn place(&self) -> (usize, usize, usize) {
+        let Some(line) = self.top.checked_sub(self.header) else {
+            return (0, 0, 1);
+        };
+        let block = self
+            .starts
+            .partition_point(|&start| start <= line)
+            .saturating_sub(1);
+        let (start, length) = self.block_lines(block);
+        (block, line.saturating_sub(start).min(length - 1), length)
+    }
+
+    /// The line a place in the post is on now. In a block that has changed its length, by a
+    /// picture arriving or the window's width changing, the place is as far through as it was,
+    /// and the block's last line stays its last.
+    fn line_of(&self, (block, offset, length): (usize, usize, usize)) -> usize {
+        if self.starts.is_empty() || (block, offset) == (0, 0) {
+            return 0;
+        }
+        let block = block.min(self.starts.len() - 1);
+        let (start, now) = self.block_lines(block);
+        let into = if now == length {
+            offset
+        } else if offset + 1 == length {
+            now - 1
+        } else {
+            (offset as f64 / length as f64 * now as f64).round() as usize
+        };
+        self.header + start + into.min(now - 1)
     }
 
     /// Shows the article from the post's page, or the feed's text, from its top.
@@ -1215,6 +1414,7 @@ impl Reader {
         self.post.position = 0.0;
         self.width = 0;
         self.top = 0;
+        self.stale = true;
     }
 
     fn last_top(&self) -> usize {
@@ -1225,13 +1425,14 @@ impl Reader {
         self.top = self.top.saturating_add_signed(by).min(self.last_top());
     }
 
-    /// How far down the window's top is, to come back to. A post read to its end starts again
-    /// from the top.
+    /// The place to come back to: the number of the block at the window's top, and in the
+    /// fraction how far through it. A post read to its end starts again from the top.
     fn position(&self) -> f64 {
         if self.lines.is_empty() || self.top >= self.last_top() {
             return 0.0;
         }
-        self.top as f64 / self.lines.len() as f64
+        let (block, offset, length) = self.place();
+        block as f64 + (offset as f64 / length as f64).min(0.999)
     }
 
     /// How much of the post is above the window's bottom.
@@ -1558,6 +1759,72 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("The whole article."))
         );
+    }
+
+    #[test]
+    fn a_picture_is_sent_then_shown_and_forgotten_on_leaving() {
+        let mut store = Store::in_memory().unwrap();
+        let filler: String = (0..40).map(|n| format!("<p>Paragraph {n}</p>")).collect();
+        let html =
+            format!("<p>Before</p><img src='https://a.example/p.png' alt='A chart'>{filler}");
+        let fetched = Fetched {
+            title: Some("Charts".into()),
+            posts: vec![post("c1", "A post with a chart", 1, &html)],
+            ..Default::default()
+        };
+        subscribe(&mut store, "https://charts.example/feed", &fetched, None).unwrap();
+        let mut app = App::new(store, Jobs::new()).unwrap();
+        app.set_cell((10, 20));
+        keys(&mut app, "jl");
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|line| line.contains("▣ A chart"))
+        );
+        assert!(app.take_graphics().is_empty());
+
+        // Scrolled down a little, the picture arrives above the window's top.
+        keys(&mut app, "jjjjjj");
+        let top = screen(&mut app)[0].clone();
+        let id = app.feeds[0].posts[0].id;
+        let picture = Picture {
+            png: vec![1, 2, 3],
+            width: 100,
+            height: 60,
+        };
+        let done = Done::Picture {
+            post_id: id,
+            src: "https://a.example/p.png".into(),
+            result: Ok(picture),
+        };
+        app.jobs.done_sender().send(done).unwrap();
+        app.tick().unwrap();
+        app.prepare(Rect::new(0, 0, 40, 12));
+        let sent = String::from_utf8(app.take_graphics()).unwrap();
+        assert!(
+            sent.starts_with("\x1b_Ga=T,U=1,f=100,i=1,c=20,r=6,q=2,m=0;"),
+            "{sent:?}"
+        );
+        assert_eq!(
+            screen(&mut app)[0],
+            top,
+            "the text being read stays where it was"
+        );
+        assert!(app.take_graphics().is_empty(), "sent once");
+
+        keys(&mut app, "gg");
+        let shown = screen(&mut app);
+        assert!(shown.iter().all(|line| !line.contains("▣")));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|line| line.contains('\u{10EEEE}'))
+                .count(),
+            6
+        );
+
+        keys(&mut app, "q");
+        assert_eq!(app.take_graphics(), b"\x1b_Ga=d,d=I,i=1,q=2;\x1b\\");
     }
 
     #[test]

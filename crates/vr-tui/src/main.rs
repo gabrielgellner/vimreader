@@ -49,7 +49,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut store = Store::open(&folder.join("vimreader.db"))?;
     let feeds_file = FeedsFile::new(cli.feeds.unwrap_or_else(vr_tui::feeds_file));
     match cli.command {
-        None => vr_tui::run::run(store, feeds_file)?,
+        None => vr_tui::run::run(store, feeds_file, folder.join("pictures"))?,
         Some(Command::Add { addresses }) => {
             let client = Client::new();
             for address in addresses {

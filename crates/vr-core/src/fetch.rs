@@ -52,6 +52,9 @@ pub enum FetchError {
 
 /// The most a feed or a page may weigh.
 const BODY_LIMIT: u64 = 20 * 1024 * 1024;
+/// What's asked for when a feed is wanted, or a page that names one.
+const FEEDS: &str = "application/atom+xml, application/rss+xml, application/feed+json, \
+                     application/xml;q=0.9, text/html;q=0.8, */*;q=0.5";
 /// Where a site's feed often is when its pages don't say.
 const GUESSES: [&str; 6] = [
     "feed",
@@ -94,13 +97,11 @@ impl Client {
     fn get(
         &self,
         url: &str,
+        accept: &str,
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<Option<Page>, FetchError> {
-        let mut request = self
-            .agent
-            .get(url)
-            .header("Accept", "application/atom+xml, application/rss+xml, application/feed+json, application/xml;q=0.9, text/html;q=0.8, */*;q=0.5");
+        let mut request = self.agent.get(url).header("Accept", accept);
         if let Some(etag) = etag {
             request = request.header("If-None-Match", etag);
         }
@@ -144,7 +145,7 @@ impl Client {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<Outcome, FetchError> {
-        let Some(page) = self.get(url, etag, last_modified)? else {
+        let Some(page) = self.get(url, FEEDS, etag, last_modified)? else {
             return Ok(Outcome::NotModified);
         };
         let mut fetched = parse_feed(&page.bytes, &page.url)?;
@@ -157,9 +158,17 @@ impl Client {
     /// carries a summary. What surrounds the article on the page is left behind.
     pub fn article(&self, url: &str) -> Result<String, FetchError> {
         let page = self
-            .get(url, None, None)?
+            .get(url, "text/html, */*;q=0.5", None, None)?
             .ok_or(FetchError::NoArticle(url.to_string()))?;
         extract_article(&String::from_utf8_lossy(&page.bytes), &page.url)
+    }
+
+    /// Fetches a picture, as the bytes of its file.
+    pub fn image(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        let page = self.get(url, "image/*", None, None)?;
+        Ok(page
+            .ok_or_else(|| FetchError::Http("nothing came back".into()))?
+            .bytes)
     }
 
     /// Finds the feed for an address someone typed: the feed itself, a page that names its feed,
@@ -168,7 +177,7 @@ impl Client {
     pub fn find(&self, input: &str) -> Result<(String, Fetched), FetchError> {
         let start = normalize(input)?;
         let page = self
-            .get(start.as_str(), None, None)?
+            .get(start.as_str(), FEEDS, None, None)?
             .ok_or(FetchError::NoFeed(start.to_string()))?;
         if let Ok(mut fetched) = parse_feed(&page.bytes, &page.url) {
             fetched.etag = page.etag;

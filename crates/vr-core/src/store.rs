@@ -50,7 +50,9 @@ pub struct Post {
     /// The article from the post's own page, once it has been fetched, for a feed that only
     /// carries a summary.
     pub full_html: Option<String>,
-    /// How far down the reader was when it was last closed, from 0 to 1.
+    /// Where the reader was when it was last closed: the number of the block at the window's top,
+    /// counted from 0, and in its fraction how far through that block. A place kept this way
+    /// holds when the window's width changes and when pictures arrive.
     pub position: f64,
 }
 
@@ -306,7 +308,7 @@ impl Store {
     pub fn set_position(&self, post_id: i64, position: f64) -> Result<()> {
         self.conn.execute(
             "UPDATE posts SET position = ?2 WHERE id = ?1",
-            params![post_id, position.clamp(0.0, 1.0)],
+            params![post_id, position.max(0.0)],
         )?;
         Ok(())
     }

@@ -2,12 +2,15 @@
 //! [`Jobs::done`], for whoever owns the store to write.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use vr_core::fetch::{Client, Fetched, Outcome};
 use vr_core::store::Feed;
+
+use crate::graphics::{self, Picture};
 
 /// How many feeds are fetched at once.
 const WORKERS: usize = 8;
@@ -28,12 +31,28 @@ pub enum Done {
         post_id: i64,
         result: Result<String, String>,
     },
+    /// One of a post's pictures was fetched and made ready to send to the terminal.
+    Picture {
+        post_id: i64,
+        src: String,
+        result: Result<Picture, String>,
+    },
 }
 
 pub struct Jobs {
     client: Client,
     sender: Sender<Done>,
     pub done: Receiver<Done>,
+    /// The folder fetched pictures are kept in, as their files came.
+    cache: Option<PathBuf>,
+}
+
+/// A name for an address's file in the cache: FNV-1a, which is the same on every run.
+fn cache_name(url: &str) -> String {
+    let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
 }
 
 impl Default for Jobs {
@@ -49,6 +68,7 @@ impl Jobs {
             client: Client::new(),
             sender,
             done,
+            cache: None,
         }
     }
 
@@ -87,6 +107,48 @@ impl Jobs {
                 }
             });
         }
+    }
+
+    /// Keeps fetched pictures in a folder, so a post read once shows them at once, and offline.
+    pub fn with_cache(mut self, folder: PathBuf) -> Self {
+        self.cache = Some(folder);
+        self
+    }
+
+    /// Fetches a post's pictures, one after another in the post's order, and makes each no
+    /// larger than `most` pixels. One [`Done::Picture`] comes back for each.
+    pub fn pictures(&self, post_id: i64, sources: Vec<String>, most: (u32, u32)) {
+        let (client, sender, cache) =
+            (self.client.clone(), self.sender.clone(), self.cache.clone());
+        thread::spawn(move || {
+            for src in sources {
+                let file = cache.as_ref().map(|folder| folder.join(cache_name(&src)));
+                let kept = file.as_ref().and_then(|file| std::fs::read(file).ok());
+                let bytes = match kept {
+                    Some(bytes) => Ok(bytes),
+                    None => client
+                        .image(&src)
+                        .map_err(|e| e.to_string())
+                        .inspect(|bytes| {
+                            if let Some(file) = &file {
+                                let _ = file.parent().map(std::fs::create_dir_all);
+                                let _ = std::fs::write(file, bytes);
+                            }
+                        }),
+                };
+                let result = bytes.and_then(|bytes| graphics::decode(&bytes, most));
+                if sender
+                    .send(Done::Picture {
+                        post_id,
+                        src,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     /// Fetches the article from a post's own page. One [`Done::Article`] comes back.
