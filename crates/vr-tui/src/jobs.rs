@@ -34,6 +34,8 @@ pub enum Done {
         input: String,
         result: Result<(String, Fetched), String>,
     },
+    /// The list of blogs to choose from was fetched, as OPML.
+    Blogs(Result<String, String>),
     /// A post's own page was fetched for its article, as HTML.
     Article {
         post_id: i64,
@@ -200,12 +202,31 @@ impl Jobs {
     pub fn browse(&self, title: Option<String>, input: String) {
         let (client, sender) = (self.client.clone(), self.sender.clone());
         thread::spawn(move || {
-            let result = client.find(&input).map_err(|e| e.to_string());
+            // A feed that has moved is looked for again from the front of its site, as a
+            // list of blogs gathered a while ago needs.
+            let front = input.split_once("://").and_then(|(scheme, rest)| {
+                let (host, path) = rest.split_once('/')?;
+                (!path.is_empty()).then(|| format!("{scheme}://{host}/"))
+            });
+            let result = client.find(&input).or_else(|error| match &front {
+                Some(front) => client.find(front).map_err(|_| error),
+                None => Err(error),
+            });
+            let result = result.map_err(|e| e.to_string());
             let _ = sender.send(Done::Browsed {
                 title,
                 input,
                 result,
             });
+        });
+    }
+
+    /// Fetches a list of blogs, as OPML. One [`Done::Blogs`] comes back.
+    pub fn blogs(&self, url: &'static str) {
+        let (client, sender) = (self.client.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let result = client.text(url).map_err(|e| e.to_string());
+            let _ = sender.send(Done::Blogs(result));
         });
     }
 

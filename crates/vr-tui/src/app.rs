@@ -33,6 +33,11 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 /// How many posts an open subscription shows before it's opened all the way.
 const RECENT: usize = 3;
+/// A list of personal blogs to choose from: those that have done well on Hacker News.
+const BLOGS: &str =
+    "https://raw.githubusercontent.com/outcoldman/hackernews-personal-blogs/master/list.opml";
+/// How long the list is kept before it's fetched again, in seconds: a month.
+const BLOGS_KEPT: i64 = 30 * 24 * 60 * 60;
 /// How many places the outline's cursor has jumped from are kept to go back to.
 const JUMPS: usize = 50;
 /// The id the shelf has where a blog has its own: no blog's.
@@ -57,6 +62,10 @@ const HELP: &[(&str, &str)] = &[
     ("h", "to the post's subscription, or fold it"),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
+    (
+        "Space f",
+        "find a blog by typing, in a list of those Hacker News has liked, to look through it",
+    ),
     (
         "Space b",
         "choose what to look through by typing: a source, or the blog of the page being read",
@@ -222,6 +231,8 @@ pub struct App {
     /// A list to choose from by typing, over everything else.
     picker: Option<Picker<Pick>>,
     browsing: Option<Browsing>,
+    /// Whether the list of blogs was asked for and is to open when it comes.
+    wants_blogs: bool,
     /// The lists the one being looked through was reached from, to come back to.
     browsed: Vec<Browsing>,
     /// What the outline's cursor was on before each jump, to go back through, and what it
@@ -358,6 +369,21 @@ pub fn import(
     Ok(added)
 }
 
+/// A blog by its site, for a list: the host, with the path where the host is a feed
+/// service's and says nothing.
+fn site_of(feed: &str) -> String {
+    let host = host_of(feed);
+    match host.contains("feedburner.") || host == "medium.com" || host.ends_with("substack.com") {
+        true => {
+            let rest = feed.split_once("://").map_or(feed, |(_, rest)| rest);
+            rest.trim_start_matches("www.")
+                .trim_end_matches('/')
+                .to_string()
+        }
+        false => host,
+    }
+}
+
 fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split('/')
@@ -445,6 +471,7 @@ impl App {
             results: None,
             picker: None,
             browsing: None,
+            wants_blogs: false,
             browsed: Vec::new(),
             been: Vec::new(),
             ahead: Vec::new(),
@@ -952,6 +979,22 @@ impl App {
                         });
                     }
                     Err(error) => self.status = format!("{input}: {error}"),
+                },
+                Done::Blogs(result) => match result {
+                    Ok(text) => {
+                        self.store.set_setting("blogs", &text)?;
+                        self.store.set_setting("blogs_at", &self.now.to_string())?;
+                        // Asked for by hand, it opens. Fetched again because it was old, it's
+                        // only kept.
+                        if std::mem::take(&mut self.wants_blogs) {
+                            self.status.clear();
+                            self.pick_blog(&text);
+                        }
+                    }
+                    Err(error) if std::mem::take(&mut self.wants_blogs) => {
+                        self.status = format!("the list of blogs: {error}");
+                    }
+                    Err(_) => {}
                 },
                 Done::Found { input, result } => {
                     let entry = self.syncing.remove(&input);
@@ -1480,6 +1523,7 @@ impl App {
                 KeyCode::Char('?') => self.help = true,
                 // Space is the leader everywhere but in a page's list of links.
                 KeyCode::Char('b') if prefix == Some(' ') && !control => self.pick_source(),
+                KeyCode::Char('f') if prefix == Some(' ') && !control => self.find_blog()?,
                 KeyCode::Char(' ') if prefix.is_none() && !control && self.links.is_none() => {
                     self.prefix = Some(' ');
                 }
@@ -1636,8 +1680,62 @@ impl App {
             pick: Pick::Browse(Some(source.title.clone()), source.url),
             label: source.title,
         });
-        let items = here.into_iter().chain(sources).collect();
+        // And the way to the long list, which is a list of its own.
+        let blogs = Item {
+            label: "A blog, from a list of those Hacker News has liked".to_string(),
+            detail: "Space f".to_string(),
+            pick: Pick::Blogs,
+        };
+        let items = here.into_iter().chain(sources).chain([blogs]).collect();
         self.picker = Some(Picker::new("Browse", items));
+    }
+
+    /// Opens the list of blogs to choose one from: the one kept, or fetched first when
+    /// there's none. One kept a month is fetched again behind it.
+    fn find_blog(&mut self) -> Result<()> {
+        let kept = self.store.setting("blogs")?.filter(|text| !text.is_empty());
+        let at = self
+            .store
+            .setting("blogs_at")?
+            .and_then(|at| at.parse::<i64>().ok());
+        let old = at.is_none_or(|at| self.now - at > BLOGS_KEPT);
+        match kept {
+            Some(text) => {
+                self.pick_blog(&text);
+                if old {
+                    self.jobs.blogs(BLOGS);
+                }
+            }
+            None => {
+                self.status = "fetching the list of blogs".to_string();
+                self.wants_blogs = true;
+                self.jobs.blogs(BLOGS);
+            }
+        }
+        Ok(())
+    }
+
+    /// The list of blogs as lines to choose from: each by its site, with the name it has in
+    /// the list beside it, and those already subscribed to left out.
+    fn pick_blog(&mut self, opml: &str) {
+        let outlines = match opml::parse(opml) {
+            Ok(outlines) => outlines,
+            Err(error) => {
+                self.status = format!("the list of blogs: {error}");
+                return;
+            }
+        };
+        let subscribed: HashSet<&str> = self.feeds.iter().map(|view| &view.feed.url[..]).collect();
+        let items = outlines
+            .into_iter()
+            .filter(|outline| !subscribed.contains(&outline.feed_url[..]))
+            .map(|outline| Item {
+                label: site_of(&outline.feed_url),
+                detail: outline.title.unwrap_or_default(),
+                pick: Pick::Browse(None, outline.feed_url),
+            })
+            .collect();
+        self.picker = Some(Picker::new("Blogs", items));
     }
 
     /// Keys in the list to choose from: what's typed narrows it.
@@ -1672,6 +1770,11 @@ impl App {
                     Some(Pick::Browse(title, address)) => {
                         self.status = format!("fetching {}", title.as_deref().unwrap_or(&address));
                         self.jobs.browse(title, address);
+                    }
+                    Some(Pick::Blogs) => {
+                        if let Err(error) = self.find_blog() {
+                            self.status = error.to_string();
+                        }
                     }
                     None => {}
                 }
@@ -2354,6 +2457,7 @@ impl App {
             "search" | "s" | "grep" => self.search(argument)?,
             "browse" | "b" => self.browse_source(argument),
             "hn" => self.browse_source("hn"),
+            "blogs" => self.find_blog()?,
             "add" => {
                 // With no address: the link under the cursor, or the page a link led to.
                 let here = self
@@ -2740,6 +2844,8 @@ impl Links {
 enum Pick {
     /// Look through a feed, by the name it has here if it has one, and its address.
     Browse(Option<String>, String),
+    /// Open the list of blogs to choose one from.
+    Blogs,
 }
 
 /// A source being looked through: what its feed has now, each a link to someone's page.
@@ -4203,7 +4309,10 @@ mod tests {
         let mut app = app();
         let blogs = app.feeds.len();
         keys(&mut app, ":browse nowhere\n");
-        assert_eq!(app.status, ":browse hn, lobsters, or an address");
+        assert_eq!(
+            app.status,
+            ":browse hn, best, lobsters, smallweb, bear, rpg, blogroll, or an address"
+        );
         let link = |n: i64| NewPost {
             url: Some(format!("https://www.blog{n}.example/post")),
             ..post(&format!("hn{n}"), &format!("Story {n}"), n, "")
@@ -4351,6 +4460,61 @@ mod tests {
         keys(&mut app, "\t\n b");
         let first = app.picker.as_ref().unwrap().chosen().unwrap();
         assert!(first.label.starts_with("What else "), "{}", first.label);
+    }
+
+    #[test]
+    fn a_blog_is_found_in_the_list_by_typing() {
+        let mut app = app();
+        let opml = "<opml version=\"2.0\"><body>\
+            <outline type=\"rss\" title=\"alice\" xmlUrl=\"https://blog.alice.example/feed.xml\"/>\
+            <outline type=\"rss\" title=\"bob\" xmlUrl=\"https://feeds.feedburner.com/bobstuff\"/>\
+            <outline type=\"rss\" title=\"quiet\" xmlUrl=\"https://quiet.example/feed\"/>\
+            </body></opml>";
+        // Nothing kept yet: it's fetched, and opens when it comes.
+        keys(&mut app, " f");
+        assert!(app.picker.is_none());
+        assert_eq!(app.status, "fetching the list of blogs");
+        app.jobs
+            .done_sender()
+            .send(Done::Blogs(Ok(opml.into())))
+            .unwrap();
+        while app.picker.is_none() {
+            app.tick().unwrap();
+        }
+        // The blog already subscribed to isn't in it, and a feed service's host has its path.
+        let labels = |app: &mut App| -> Vec<String> {
+            let shown = screen(app);
+            let lines = shown
+                .iter()
+                .filter(|line| line.contains(".example") || line.contains("feedburner"));
+            lines
+                .map(|line| {
+                    line.trim_matches(|c: char| c == '│' || c == ' ')
+                        .to_string()
+                })
+                .collect()
+        };
+        let all = labels(&mut app);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(
+            all[1].starts_with("feeds.feedburner.com/bobstuff"),
+            "{all:?}"
+        );
+        // The name beside it is searched too.
+        keys(&mut app, "bob");
+        let chosen = app.picker.as_ref().unwrap().chosen().unwrap();
+        assert_eq!(chosen.label, "feeds.feedburner.com/bobstuff");
+        keys(&mut app, "\n");
+        assert_eq!(app.status, "fetching https://feeds.feedburner.com/bobstuff");
+        // Kept, it opens at once the next time, from the other list too.
+        keys(&mut app, " bblog,\n");
+        assert!(
+            app.picker
+                .as_ref()
+                .unwrap()
+                .chosen()
+                .is_some_and(|item| item.label.contains("alice"))
+        );
     }
 
     #[test]

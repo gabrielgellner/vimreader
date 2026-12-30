@@ -87,6 +87,14 @@ is: `Enter` takes the line the cursor is on, `C-n` and `C-p` or the arrows move,
 In a page a link led to, that page's blog is the first line. An address typed there is looked
 through too.
 
+`Space f` (or `:blogs`) finds a blog by typing, in a list of some twelve hundred personal blogs
+that have done well on Hacker News: `Enter` lists the blog's posts to look through, and `:add`
+there subscribes. The list is fetched once and kept for a month.
+
+The sources there unasked are Hacker News (`hn`) and its best of late (`best`), Lobsters
+(`lobsters`), Kagi's Small Web (`smallweb`), Bear Blog's trending posts (`bear`), RPG Planet (`rpg`)
+and blogroll.org's newly listed (`blogroll`).
+
 `:browse hn` (or `:hn`) fetches Hacker News's front page as a list of links to look through, and
 `:browse lobsters` does the same for Lobsters. `Enter` reads a link's page here and `q` comes back
 to the list, `o` opens it in the browser, `y` copies its address, `a` subscribes to the blog it's
