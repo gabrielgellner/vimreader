@@ -11,6 +11,7 @@ rust-version.workspace = true
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+nucleo-matcher = "0.3.1"
 ratatui = "0.30.2"
 resvg = "0.51.0"
 thiserror = "2.0.27"
