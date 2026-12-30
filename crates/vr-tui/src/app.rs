@@ -12,8 +12,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
+use vr_core::dict::{self, Kind, Part};
+use vr_core::doc::Inline;
 use vr_core::fetch::{Fetched, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, PostHead, Store, StoreError};
@@ -21,7 +23,7 @@ use vr_core::subs::{Entry, FeedsFile};
 
 use crate::graphics;
 use crate::jobs::{Done, Jobs};
-use crate::layout::{Target, fit};
+use crate::layout::{Target, fit, wrap};
 use crate::reader::{Reader, Shown};
 use crate::theme;
 
@@ -34,6 +36,8 @@ const OUTLINE_WIDTH: u16 = 100;
 const TEXT_WIDTH: u16 = 76;
 /// The lines kept between the cursor and the window's edge.
 const SCROLL_OFF: usize = 3;
+/// The most columns a dictionary entry's text is wrapped to.
+const ENTRY_WIDTH: usize = 68;
 /// A feed whose longest post is shorter than this, in bytes of HTML, carries summaries, and its
 /// posts' own pages are fetched for their articles.
 const SUMMARY_FEED: usize = 1500;
@@ -64,6 +68,7 @@ const HELP: &[(&str, &str)] = &[
         "gx",
         "open the link or picture under the cursor in the browser",
     ),
+    ("K", "what the word under the cursor means"),
     ("C-o C-i", "back from a link, and forward again"),
     ("] [", "the next, the previous post from the same blog"),
     (
@@ -138,6 +143,10 @@ pub struct App {
     /// `g` or `z`, waiting for its second key.
     prefix: Option<char>,
     help: bool,
+    /// A word's entry in the dictionary, in a window over the text, and the word last asked of
+    /// Wiktionary, whose answer is shown if it's still wanted when it comes.
+    lookup: Option<Lookup>,
+    asking: Option<String>,
     /// `feeds.toml`, when the program keeps one, and the entries of it being looked up, by address.
     feeds_file: Option<FeedsFile>,
     syncing: HashMap<String, Entry>,
@@ -323,6 +332,8 @@ impl App {
             new_posts: 0,
             prefix: None,
             help: false,
+            lookup: None,
+            asking: None,
             feeds_file: None,
             syncing: HashMap::new(),
             not_found: Vec::new(),
@@ -616,6 +627,18 @@ impl App {
                         }
                     }
                 }
+                Done::Defined { word, result } => {
+                    if self.asking.as_ref() == Some(&word) {
+                        self.asking = None;
+                        match result {
+                            Ok(parts) => {
+                                self.status.clear();
+                                self.lookup = Some(Lookup::new(word, parts));
+                            }
+                            Err(error) => self.status = error,
+                        }
+                    }
+                }
                 Done::Found { input, result } => {
                     let entry = self.syncing.remove(&input);
                     match result {
@@ -899,6 +922,8 @@ impl App {
                     '/' => '?',
                     ';' => ':',
                     '[' => '{',
+                    '4' => '$',
+                    '6' => '^',
                     ']' => '}',
                     other => other.to_ascii_uppercase(),
                 })
@@ -913,10 +938,29 @@ impl App {
             self.help = false;
             return Ok(());
         }
+        if let Some(lookup) = &mut self.lookup {
+            // The window scrolls, and any other key puts it away.
+            let page = lookup.height.max(1);
+            match code {
+                KeyCode::Char('d') if control => lookup.top += (page / 2).max(1),
+                KeyCode::Char('u') if control => {
+                    lookup.top = lookup.top.saturating_sub((page / 2).max(1));
+                }
+                KeyCode::Char('j') | KeyCode::Down => lookup.top += 1,
+                KeyCode::Char('k') | KeyCode::Up => lookup.top = lookup.top.saturating_sub(1),
+                KeyCode::Char(' ') | KeyCode::PageDown => lookup.top += page,
+                KeyCode::PageUp => lookup.top = lookup.top.saturating_sub(page),
+                KeyCode::Char('g') => lookup.top = 0,
+                KeyCode::Char('G') => lookup.top = usize::MAX / 2,
+                _ => self.lookup = None,
+            }
+            return Ok(());
+        }
         if self.mode != Mode::Normal {
             return self.key_in_prompt(code);
         }
         self.status.clear();
+        self.asking = None;
         let prefix = self.prefix.take();
         match code {
             KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
@@ -1049,6 +1093,17 @@ impl App {
             (None, KeyCode::Char(' ') | KeyCode::PageDown) => reader.page(page - 1),
             (None, KeyCode::PageUp) => reader.page(1 - page),
             (None, KeyCode::Char('G')) => reader.go_bottom(),
+            (None, KeyCode::Char('K')) => match reader.word() {
+                Some(word) => match dict::system(&word) {
+                    Some(parts) => self.lookup = Some(Lookup::new(word, parts)),
+                    None => {
+                        self.status = format!("looking up “{word}” in Wiktionary");
+                        self.asking = Some(word.clone());
+                        self.jobs.define(word);
+                    }
+                },
+                None => self.status = "no word under the cursor".to_string(),
+            },
             (None, KeyCode::Tab) => {
                 if !reader.next_mark(true) {
                     self.status = "no link after this".to_string();
@@ -1234,6 +1289,9 @@ impl App {
             self.draw_outline(frame, body);
         }
         self.draw_bottom(frame, bottom);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.draw(frame, body);
+        }
         if self.help {
             draw_help(frame, body);
         }
@@ -1326,7 +1384,9 @@ impl App {
         };
         let Some(reader) = &self.reader else { return };
         frame.render_widget(Paragraph::new(reader.visible()), column);
-        if let Some((across, down)) = reader.cursor_in_window() {
+        // A window over the text hides the cursor with it.
+        let covered = self.help || self.lookup.is_some();
+        if let Some((across, down)) = reader.cursor_in_window().filter(|_| !covered) {
             let across = across.min(column.width.saturating_sub(1));
             frame.set_cursor_position(Position::new(column.x + across, column.y + down));
         }
@@ -1372,6 +1432,93 @@ impl App {
             let x = area.x + 1 + (left.width() as u16).min(room as u16);
             frame.set_cursor_position(Position::new(x, area.y));
         }
+    }
+}
+
+/// A word's entry in the dictionary, in a window over the text.
+struct Lookup {
+    word: String,
+    parts: Vec<Part>,
+    top: usize,
+    /// How many lines the window showed when last drawn.
+    height: usize,
+}
+
+impl Lookup {
+    fn new(word: String, parts: Vec<Part>) -> Self {
+        Self {
+            word,
+            parts,
+            top: 0,
+            height: 0,
+        }
+    }
+
+    /// The entry as lines of a width: senses hung from their numbers, the senses under them
+    /// from a dot, and a gap before each part of speech and section.
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let accent = Style::new().fg(theme::ACCENT);
+        let mut lines: Vec<Line> = Vec::new();
+        for part in &self.parts {
+            let text = part.text.as_str();
+            let (marker, text, style, mark_style) = match part.kind {
+                Kind::Head => (String::new(), text, theme::bold(), accent),
+                Kind::Sense => {
+                    let (number, text) = text.split_once(' ').unwrap_or(("", text));
+                    (format!("{number:>2} "), text, Style::new(), accent)
+                }
+                Kind::Sub => ("   • ".to_string(), text, Style::new(), theme::faint()),
+                Kind::Title => (String::new(), text, accent, accent),
+                Kind::Plain => ("   ".to_string(), text, Style::new(), accent),
+            };
+            if matches!(part.kind, Kind::Head | Kind::Title) && !lines.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            let indent = marker.width();
+            let inline = Inline {
+                text: text.to_string(),
+                style: Default::default(),
+                link: None,
+            };
+            let rows = wrap(&[inline], width.saturating_sub(indent).max(8), style);
+            for (row, mut spans) in rows.into_iter().enumerate() {
+                let lead = match row {
+                    0 => Span::styled(marker.clone(), mark_style),
+                    _ => Span::raw(" ".repeat(indent)),
+                };
+                spans.insert(0, lead);
+                lines.push(Line::from(spans));
+            }
+        }
+        lines
+    }
+
+    fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        // The frame and a column of padding on each side.
+        let width = (ENTRY_WIDTH as u16 + 4).min(area.width);
+        let lines = self.lines(width.saturating_sub(4) as usize);
+        let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(3));
+        self.height = (height as usize).saturating_sub(2);
+        self.top = self.top.min(lines.len().saturating_sub(self.height));
+        let window = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height: height.min(area.height),
+        };
+        frame.render_widget(Clear, window);
+        let frame_style = Style::new().fg(theme::TEXT).bg(theme::MANTLE);
+        let mut block = Block::bordered()
+            .title(format!(" {} ", self.word))
+            .padding(Padding::horizontal(1))
+            .style(frame_style);
+        if lines.len() > self.height {
+            let shown = (self.top + self.height) * 100 / lines.len();
+            let more = Line::styled(format!(" j k · {shown}% "), theme::faint()).right_aligned();
+            block = block.title_bottom(more);
+        }
+        let shown: Vec<Line> = lines.into_iter().skip(self.top).take(self.height).collect();
+        frame.render_widget(Paragraph::new(shown).block(block), window);
     }
 }
 
@@ -1877,6 +2024,54 @@ mod tests {
         keys(&mut app, "q");
         assert!(app.reader.is_none() && app.forward.is_empty());
         assert_eq!(app.rows[app.cursor], Row::Post(0, 0));
+    }
+
+    #[test]
+    fn the_word_under_the_cursor_is_looked_up() {
+        let mut app = reading_links();
+        let word = |app: &App| app.reader.as_ref().unwrap().word();
+        // On "See", then on "another," with its comma, then on the space after it.
+        keys(&mut app, "jjj");
+        assert_eq!(word(&app).as_deref(), Some("See"));
+        keys(&mut app, "wwwwwl");
+        assert_eq!(word(&app).as_deref(), Some("another"));
+        keys(&mut app, "el");
+        assert_eq!(word(&app), None);
+
+        // What Wiktionary answers is shown if the word is still the one wanted.
+        let parts = vec![
+            Part {
+                kind: Kind::Head,
+                text: "another | determiner".into(),
+            },
+            Part {
+                kind: Kind::Sense,
+                text: "1 one more, in addition to a former number".into(),
+            },
+        ];
+        let answer = |word: &str| Done::Defined {
+            word: word.into(),
+            result: Ok(parts.clone()),
+        };
+        app.jobs.done_sender().send(answer("another")).unwrap();
+        app.tick().unwrap();
+        assert!(app.lookup.is_none(), "nobody asked");
+        app.asking = Some("another".into());
+        app.jobs.done_sender().send(answer("another")).unwrap();
+        app.tick().unwrap();
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains("┌ another ─"), "{shown}");
+        assert!(
+            shown.contains("│  1 one more, in addition to a former"),
+            "{shown}"
+        );
+        keys(&mut app, "j");
+        assert!(app.lookup.is_some(), "j scrolls the window");
+        keys(&mut app, "q");
+        assert!(
+            app.lookup.is_none() && app.reader.is_some(),
+            "q puts it away, and no more"
+        );
     }
 
     #[test]

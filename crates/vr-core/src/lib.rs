@@ -7,6 +7,7 @@
 //! - [`subs`]: `feeds.toml`, the subscriptions as a file to edit by hand.
 //! - [`doc`]: a post's HTML as headings, paragraphs, quotes, lists, code and images.
 
+pub mod dict;
 pub mod doc;
 pub mod fetch;
 pub mod opml;
