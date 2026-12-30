@@ -57,17 +57,53 @@ pub struct Source {
     pub name: String,
     pub title: String,
     pub url: String,
+    /// What it's about, for one that keeps to a subject.
+    pub topic: Option<String>,
 }
+
+/// The fewest points a Hacker News story found by a search needs, with nothing said.
+const POINTS: i64 = 30;
 
 impl Source {
     fn new(name: &str, title: &str, url: &str) -> Self {
         let (name, title, url) = (name.to_string(), title.to_string(), url.to_string());
-        Self { name, title, url }
+        let topic = None;
+        Self {
+            name,
+            title,
+            url,
+            topic,
+        }
     }
 
-    /// The sources there are with nothing said: two aggregators, and streams of posts from
-    /// people's own blogs.
+    fn about(topic: &str, name: &str, title: &str, url: &str) -> Self {
+        let mut source = Self::new(name, title, url);
+        source.topic = Some(topic.to_string());
+        source
+    }
+
+    /// Where Lobsters keeps the stories under these tags, which commas or spaces part.
+    pub fn lobsters(tags: &str) -> String {
+        let tags: Vec<&str> = tags
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        format!("https://lobste.rs/t/{}.rss", tags.join(","))
+    }
+
+    /// Where the Hacker News stories a search finds are, those with this many points or more.
+    pub fn hacker_news(query: &str, points: i64) -> String {
+        let points = points.to_string();
+        let search = [("q", query.trim()), ("points", points.as_str())];
+        url::Url::parse_with_params("https://hnrss.org/newest", search)
+            .map_or_else(|_| "https://hnrss.org/newest".to_string(), String::from)
+    }
+
+    /// The sources there are with nothing said: aggregators and streams of posts from people's
+    /// own blogs, and then the ones that keep to a subject.
     pub fn usual() -> Vec<Source> {
+        let kagi =
+            |category: &str| format!("https://kagi.com/api/v1/smallweb/feed/?cat={category}");
         vec![
             Source::new("hn", "Hacker News", "https://news.ycombinator.com/rss"),
             Source::new(
@@ -92,8 +128,83 @@ impl Source {
                 "blogroll.org: newly listed",
                 "https://blogroll.org/feed",
             ),
+            Source::about(
+                "programming",
+                "programming",
+                "Lobsters: programming",
+                &Source::lobsters("programming, plt, compilers"),
+            ),
+            Source::about(
+                "programming",
+                "small-programming",
+                "Kagi Small Web: programming",
+                &kagi("programming"),
+            ),
+            Source::about("tech", "small-tech", "Kagi Small Web: tech", &kagi("tech")),
+            Source::about("ai", "ai", "Lobsters: AI", &Source::lobsters("ai")),
+            Source::about(
+                "ai",
+                "hn-ai",
+                "Hacker News: AI",
+                &Source::hacker_news("AI OR LLM", 150),
+            ),
+            Source::about("ai", "small-ai", "Kagi Small Web: AI", &kagi("ai")),
+            Source::about(
+                "philosophy",
+                "philosophy",
+                "Lobsters: philosophy",
+                &Source::lobsters("philosophy"),
+            ),
+            Source::about("philosophy", "aeon", "Aeon", "https://aeon.co/feed.rss"),
+            Source::about(
+                "philosophy",
+                "dailynous",
+                "Daily Nous",
+                "https://dailynous.com/feed/",
+            ),
+            Source::about(
+                "philosophy",
+                "3qd",
+                "3 Quarks Daily",
+                "https://3quarksdaily.com/feed",
+            ),
+            Source::about(
+                "philosophy",
+                "small-essays",
+                "Kagi Small Web: essays",
+                &kagi("essays"),
+            ),
+            Source::about(
+                "jewish",
+                "lehrhaus",
+                "The Lehrhaus",
+                "https://thelehrhaus.com/feed/",
+            ),
+            Source::about(
+                "jewish",
+                "jrb",
+                "Jewish Review of Books",
+                "https://jewishreviewofbooks.com/feed/",
+            ),
         ]
     }
+}
+
+/// Whether a title has one of the muted words or phrases in it, as whole words in any case:
+/// "trump" mutes "Trump's tariffs" and leaves "A trumpet lesson".
+pub fn is_muted(title: &str, muted: &[String]) -> bool {
+    let words = |text: &str| -> String {
+        let lower = text.to_lowercase();
+        let words = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty());
+        format!(" {} ", words.collect::<Vec<_>>().join(" "))
+    };
+    let title = words(title);
+    muted
+        .iter()
+        .map(|phrase| words(phrase))
+        .any(|phrase| phrase.trim() != "" && title.contains(&phrase))
 }
 
 #[derive(Debug, Clone)]
@@ -189,13 +300,31 @@ impl FeedsFile {
                 let value = table.get(key).and_then(Item::as_str).map(str::trim);
                 value.filter(|s| !s.is_empty())
             };
-            let url = text("url").ok_or_else(|| {
-                let what = format!("[[source]] number {} has no url", index + 1);
-                SubsError::Toml(self.name(), what)
-            })?;
-            let title = text("title").or(text("name")).unwrap_or(url);
+            // An address, or what to ask Lobsters or Hacker News for.
+            let points = table.get("points").and_then(Item::as_integer);
+            let (url, made) = match (text("url"), text("lobsters"), text("hn")) {
+                (Some(url), _, _) => (url.to_string(), None),
+                (None, Some(tags), _) => {
+                    (Source::lobsters(tags), Some(format!("Lobsters: {tags}")))
+                }
+                (None, None, Some(query)) => (
+                    Source::hacker_news(query, points.unwrap_or(POINTS)),
+                    Some(format!("Hacker News: {query}")),
+                ),
+                (None, None, None) => {
+                    let what = format!("[[source]] number {} has no url", index + 1);
+                    return Err(SubsError::Toml(self.name(), what));
+                }
+            };
+            let title = text("title")
+                .or(text("name"))
+                .map(str::to_string)
+                .or(made)
+                .unwrap_or_else(|| url.clone());
             let name = text("name").map_or_else(|| title.to_lowercase(), str::to_lowercase);
-            sources.push(Source::new(&name, title, url));
+            let mut source = Source::new(&name, &title, &url);
+            source.topic = text("topic").map(str::to_lowercase);
+            sources.push(source);
         }
         for usual in Source::usual() {
             if sources.iter().all(|source| source.name != usual.name) {
@@ -203,6 +332,23 @@ impl FeedsFile {
             }
         }
         Ok(sources)
+    }
+
+    /// The words and phrases of `[browse] mute`: a link with one in its title is left out of
+    /// what a source lists.
+    pub fn muted(&self) -> Result<Vec<String>, SubsError> {
+        let document = self.document()?;
+        let listed = document
+            .get("browse")
+            .and_then(|browse| browse.get("mute"))
+            .and_then(Item::as_array);
+        Ok(listed
+            .into_iter()
+            .flatten()
+            .filter_map(|word| word.as_str())
+            .map(|word| word.trim().to_string())
+            .filter(|word| !word.is_empty())
+            .collect())
     }
 
     /// Writes a feed's level into its entry, the first whose address is one of these, or takes
@@ -396,12 +542,50 @@ mod tests {
                 ("best", "Hacker News: the best of late")
             ]
         );
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), Source::usual().len() + 1);
         assert_eq!(
             file.read().unwrap().len(),
             1,
             "a source isn't a subscription"
         );
+    }
+
+    #[test]
+    fn a_source_by_what_to_ask_for() {
+        let file = file(
+            "asked",
+            Some(
+                "[[source]]\nlobsters = \"rust, zig\"\ntopic = \"Programming\"\n\n\
+             [[source]]\nname = \"torah\"\nhn = \"talmud OR torah\"\npoints = 5\n\n\
+             [[source]]\nhn = \"stoicism\"\n\n\
+             [browse]\nmute = [\"trump\", \" White House \", \"\"]\n",
+            ),
+        );
+        let sources = file.sources().unwrap();
+        assert_eq!(sources[0].title, "Lobsters: rust, zig");
+        assert_eq!(sources[0].url, "https://lobste.rs/t/rust,zig.rss");
+        assert_eq!(sources[0].topic.as_deref(), Some("programming"));
+        assert_eq!(sources[1].name, "torah");
+        assert_eq!(
+            sources[1].url,
+            "https://hnrss.org/newest?q=talmud+OR+torah&points=5"
+        );
+        assert_eq!(
+            sources[2].url,
+            "https://hnrss.org/newest?q=stoicism&points=30"
+        );
+        assert!(sources.iter().any(|source| source.name == "aeon"));
+        assert_eq!(file.muted().unwrap(), ["trump", "White House"]);
+    }
+
+    #[test]
+    fn muting_is_by_whole_words() {
+        let muted = ["trump".to_string(), "white house".to_string()];
+        assert!(is_muted("Trump's tariffs, explained", &muted));
+        assert!(is_muted("What the White-House said", &muted));
+        assert!(!is_muted("A trumpet lesson", &muted));
+        assert!(!is_muted("A white horse in the house", &muted));
+        assert!(!is_muted("Anything", &[]));
     }
 
     #[test]

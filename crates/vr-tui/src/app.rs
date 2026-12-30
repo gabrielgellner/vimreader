@@ -19,7 +19,7 @@ use vr_core::doc::{self, Doc, Inline};
 use vr_core::fetch::{Fetched, NewPost, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
-use vr_core::subs::{Entry, FeedsFile, Source};
+use vr_core::subs::{Entry, FeedsFile, Source, is_muted};
 
 use crate::graphics;
 use crate::jobs::{Done, Jobs};
@@ -949,10 +949,22 @@ impl App {
                     input,
                     result,
                 } => match result {
-                    Ok((_, fetched)) => {
+                    Ok((_, mut fetched)) => {
                         self.results = None;
-                        let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
                         self.status.clear();
+                        // A source's links are a mix, and the muted ones are left out. A blog
+                        // asked for by its address is shown whole.
+                        if title.is_some() {
+                            let muted = self.feeds_file.as_ref().map(FeedsFile::muted);
+                            let muted = muted.and_then(|muted| muted.ok()).unwrap_or_default();
+                            let all = fetched.posts.len();
+                            fetched.posts.retain(|post| !is_muted(&post.title, &muted));
+                            match all - fetched.posts.len() {
+                                0 => {}
+                                gone => self.status = format!("{gone} muted"),
+                            }
+                        }
+                        let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
                         // What was being read is put by, with the way back from it, for q in
                         // the list to come back to.
                         let mut held = self.reader.take().map(|reader| Held {
@@ -1676,7 +1688,11 @@ impl App {
             pick: Pick::Browse(None, address),
         });
         let sources = sources.into_iter().map(|source| Item {
-            detail: host_of(&source.url),
+            // Its subject is there to type, to see only what's about it.
+            detail: match &source.topic {
+                Some(topic) => format!("{topic} · {}", host_of(&source.url)),
+                None => host_of(&source.url),
+            },
             pick: Pick::Browse(Some(source.title.clone()), source.url),
             label: source.title,
         });
@@ -1804,8 +1820,7 @@ impl App {
             Some(source) => (Some(source.title.clone()), source.url.clone()),
             None if asked.contains('.') => (None, what.trim().to_string()),
             None => {
-                let names: Vec<&str> = sources.iter().map(|s| s.name.as_str()).collect();
-                self.status = format!(":browse {}, or an address", names.join(", "));
+                self.status = ":browse a source's name or an address; Space b lists them".into();
                 return;
             }
         };
@@ -4305,13 +4320,63 @@ mod tests {
     }
 
     #[test]
+    fn muted_links_are_left_out_of_a_source() {
+        let folder = std::env::temp_dir().join(format!("vimreader-mute-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = FeedsFile::new(folder.join("feeds.toml"));
+        std::fs::write(file.path(), "[browse]\nmute = [\"election\"]\n").unwrap();
+        let mut app = app();
+        app.feeds_file = Some(file);
+        let fetched = || Fetched {
+            posts: vec![
+                post("a", "The election, again", 1, ""),
+                post("b", "A parser in an afternoon", 2, ""),
+            ],
+            ..Default::default()
+        };
+        let source = Done::Browsed {
+            title: Some("Hacker News".into()),
+            input: "https://news.ycombinator.com/rss".into(),
+            result: Ok((String::new(), fetched())),
+        };
+        app.jobs.done_sender().send(source).unwrap();
+        while app.browsing.is_none() {
+            app.tick().unwrap();
+        }
+        let titles = |app: &App| -> Vec<String> {
+            let items = &app.browsing.as_ref().unwrap().items;
+            items.iter().map(|item| item.title.clone()).collect()
+        };
+        assert_eq!(titles(&app), ["A parser in an afternoon"]);
+        assert_eq!(app.status, "1 muted");
+        // A blog asked for by its address is shown whole.
+        let blog = Done::Browsed {
+            title: None,
+            input: "https://blog.example/".into(),
+            result: Ok((String::new(), fetched())),
+        };
+        app.jobs.done_sender().send(blog).unwrap();
+        while app.browsed.is_empty() {
+            app.tick().unwrap();
+        }
+        assert_eq!(titles(&app).len(), 2);
+        // The picker has each source's subject to type.
+        keys(&mut app, "q bphilos");
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains("Aeon"), "{shown}");
+        assert!(shown.contains("philosophy · aeon.co"), "{shown}");
+        assert!(!shown.contains("Bear Blog"), "{shown}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_source_is_looked_through_and_nothing_is_subscribed() {
         let mut app = app();
         let blogs = app.feeds.len();
         keys(&mut app, ":browse nowhere\n");
         assert_eq!(
             app.status,
-            ":browse hn, best, lobsters, smallweb, bear, rpg, blogroll, or an address"
+            ":browse a source's name or an address; Space b lists them"
         );
         let link = |n: i64| NewPost {
             url: Some(format!("https://www.blog{n}.example/post")),

@@ -101,14 +101,45 @@ The sources there unasked are Hacker News (`hn`) and its best of late (`best`), 
 (`lobsters`), Kagi's Small Web (`smallweb`), Bear Blog's trending posts (`bear`), RPG Planet (`rpg`)
 and blogroll.org's newly listed (`blogroll`).
 
+Others keep to a subject, which the picker shows beside each, so typing `philosophy` after
+`Space b` lists only those. Programming: Lobsters' tags (`programming`) and Kagi's Small Web
+(`small-programming`, `small-tech`). AI: Lobsters (`ai`), Hacker News stories with 150 points
+(`hn-ai`), Kagi (`small-ai`). Philosophy: Lobsters (`philosophy`), Aeon (`aeon`), Daily Nous
+(`dailynous`), 3 Quarks Daily (`3qd`), Kagi's essays (`small-essays`). Jewish: The Lehrhaus
+(`lehrhaus`) and the Jewish Review of Books (`jrb`).
+
 `:browse hn` (or `:hn`) fetches Hacker News's front page as a list of links to look through, and
 `:browse lobsters` does the same for Lobsters. `Enter` reads a link's page here and `q` comes back
 to the list, `o` opens it in the browser, `y` copies its address, `a` subscribes to the blog it's
 on, and `r` fetches the list again. Nothing of a source is subscribed to, kept, or put in the
 outline. In a page opened from the list, `:browse` with nothing after it lists what else that
 page's blog has, `q` comes back to the source, and `:add` subscribes. `:browse <address>` looks
-through any site's feed the same way, and a `[[source]]` in
-`feeds.toml`, with a `name` and a `url`, adds one of your own.
+through any site's feed the same way.
+
+A `[[source]]` in `feeds.toml` adds one of your own, and `[browse]` says what to leave out of
+every source's list:
+
+```toml
+[[source]]
+name = "zig"                 # what :browse takes; the title in small letters with none
+title = "Lobsters: Zig"
+url = "https://lobste.rs/t/zig.rss"
+topic = "programming"        # shown in the picker, to narrow by
+
+[[source]]
+lobsters = "rust, plt"       # stories under any of these Lobsters tags
+
+[[source]]
+hn = "talmud OR torah"       # Hacker News stories a search finds
+points = 20                  # with this many points or more; 30 with nothing said
+
+[browse]
+mute = ["election", "white house"]
+```
+
+A link with a muted word or phrase in its title is left out, and the count of those is shown.
+Only whole words count, in any case: `trump` leaves "A trumpet lesson" alone. A blog looked
+through by its address is shown whole.
 
 `:search <words>` lists every post that has the words, in its title or its text, the best match
 first, with the line that matched. `/` in the outline narrows it by the titles of blogs and posts.
