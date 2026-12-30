@@ -2,6 +2,7 @@
 //! and perhaps a link, with white space already collapsed, so laying out is only wrapping.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ego_tree::{NodeId, NodeRef};
 use scraper::{Html, Node};
@@ -26,6 +27,113 @@ pub struct Inline {
     pub note: Option<usize>,
 }
 
+/// A block of code, and what the page says its words are: the page's own highlighter has
+/// already told keywords from strings, and left a class on each.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Code {
+    pub text: String,
+    /// The stretches of the text, in bytes and in order, that are something. The rest is plain.
+    pub tokens: Vec<(Range<usize>, Token)>,
+}
+
+/// What a word of code is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Token {
+    Keyword,
+    Type,
+    Function,
+    Builtin,
+    Property,
+    String,
+    Number,
+    Constant,
+    Comment,
+    Preprocessor,
+    Operator,
+    Punctuation,
+    Deleted,
+    Inserted,
+}
+
+impl Token {
+    /// What a class says its element holds, in the names Pygments, Chroma and Rouge share, and
+    /// those of highlight.js and Prism.
+    fn of_class(class: &str) -> Option<Token> {
+        class.split_whitespace().find_map(|word| {
+            let word = word.strip_prefix("hljs-").unwrap_or(word);
+            Some(match word {
+                "k" | "kd" | "kn" | "kp" | "kr" | "ow" | "nt" | "keyword" | "tag"
+                | "selector-tag" => Token::Keyword,
+                "kt" | "nc" | "nn" | "ne" | "type" | "class-name" | "class_" => Token::Type,
+                "nf" | "fm" | "nd" | "function" | "function_" | "title" => Token::Function,
+                "nb" | "bp" | "built_in" | "builtin" => Token::Builtin,
+                "na" | "nl" | "attr" | "attr-name" | "attribute" | "property" => Token::Property,
+                "s" | "s1" | "s2" | "sa" | "sb" | "sc" | "sd" | "se" | "sh" | "si" | "sr"
+                | "ss" | "sx" | "dl" | "string" | "char" | "regex" | "regexp" | "attr-value" => {
+                    Token::String
+                }
+                "m" | "mi" | "mf" | "mh" | "mo" | "mb" | "il" | "number" => Token::Number,
+                "kc" | "no" | "literal" | "boolean" | "constant" | "symbol" => Token::Constant,
+                "c" | "c1" | "cm" | "cs" | "ch" | "cpf" | "comment" | "prolog" | "doctag" => {
+                    Token::Comment
+                }
+                "cp" | "meta" | "preprocessor" | "macro" => Token::Preprocessor,
+                "o" | "operator" => Token::Operator,
+                "p" | "gp" | "punctuation" => Token::Punctuation,
+                "gd" | "deleted" | "deletion" => Token::Deleted,
+                "gi" | "inserted" | "addition" => Token::Inserted,
+                _ => return None,
+            })
+        })
+    }
+}
+
+impl Code {
+    /// The text of a `pre`, with what its elements' classes say of each piece.
+    fn read(pre: NodeRef<Node>) -> Code {
+        let (mut text, mut tokens) = (String::new(), Vec::new());
+        for node in pre.descendants() {
+            let Some(piece) = node.value().as_text() else {
+                continue;
+            };
+            let start = text.len();
+            text.push_str(piece);
+            // The nearest element around it that names something, inside the block.
+            let around = node.ancestors().take_while(|above| above.id() != pre.id());
+            let token = around
+                .filter_map(|above| above.value().as_element()?.attr("class"))
+                .find_map(Token::of_class);
+            if let Some(token) = token {
+                tokens.push((start..text.len(), token));
+            }
+        }
+        // The blank lines around it go, and what's left of each stretch is counted from there.
+        let lead = text.len() - text.trim_start_matches('\n').len();
+        let end = lead + text[lead..].trim_end().len();
+        let tokens = tokens
+            .into_iter()
+            .map(|(range, token)| {
+                (
+                    range.start.clamp(lead, end) - lead..range.end.clamp(lead, end) - lead,
+                    token,
+                )
+            })
+            .filter(|(range, _)| !range.is_empty())
+            .collect();
+        let text = text[lead..end].to_string();
+        Code { text, tokens }
+    }
+}
+
+impl From<&str> for Code {
+    fn from(text: &str) -> Self {
+        Code {
+            text: text.to_string(),
+            tokens: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Heading {
@@ -39,7 +147,7 @@ pub enum Block {
         items: Vec<Vec<Block>>,
     },
     /// Preformatted text, with its line breaks.
-    Code(String),
+    Code(Code),
     Image {
         src: String,
         alt: String,
@@ -243,7 +351,7 @@ impl Doc {
                     Block::Quote(inner) => count(inner),
                     Block::Details { summary, blocks } => of(summary) + count(blocks),
                     Block::List { items, .. } => items.iter().map(|item| count(item)).sum(),
-                    Block::Code(code) => code.split_whitespace().count(),
+                    Block::Code(code) => code.text.split_whitespace().count(),
                     Block::Table(rows) => rows
                         .iter()
                         .flatten()
@@ -504,13 +612,9 @@ impl Reader<'_> {
                 }
                 "pre" => {
                     flow.flush();
-                    let code: String = child
-                        .descendants()
-                        .filter_map(|node| node.value().as_text().map(|text| &text[..]))
-                        .collect();
-                    let code = code.trim_matches('\n').trim_end();
-                    if !code.is_empty() {
-                        flow.blocks.push(Block::Code(code.to_string()));
+                    let code = Code::read(child);
+                    if !code.text.is_empty() {
+                        flow.blocks.push(Block::Code(code));
                     }
                 }
                 "img" => {
@@ -875,6 +979,46 @@ mod tests {
             None,
         );
         assert_eq!(doc.words(), 5);
+    }
+
+    #[test]
+    fn a_code_block_keeps_what_its_highlighter_said() {
+        // As Pygments writes it, with an empty span first and a blank line before.
+        let html = "<div class=\"highlight\"><pre><span></span>\n<span class=\"k\">def</span> \
+                    <span class=\"nf\">f</span><span class=\"p\">():</span>\n    \
+                    <span class=\"k\">return</span> <span class=\"s1\">&#39;é&#39;</span>\n</pre></div>";
+        let doc = parse(html, None);
+        let [Block::Code(code)] = &doc.blocks[..] else {
+            panic!("{:?}", doc.blocks);
+        };
+        assert_eq!(code.text, "def f():\n    return 'é'");
+        let said: Vec<(&str, Token)> = code
+            .tokens
+            .iter()
+            .map(|(range, token)| (&code.text[range.clone()], *token))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("def", Token::Keyword),
+                ("f", Token::Function),
+                ("():", Token::Punctuation),
+                ("return", Token::Keyword),
+                ("'é'", Token::String),
+            ]
+        );
+        // highlight.js and Prism name theirs in words. A block with no classes is plain.
+        let html = "<pre><code class=\"language-js\"><span class=\"hljs-keyword\">let</span> x = \
+                    <span class=\"token number\">1</span></code></pre><pre>plain</pre>";
+        let doc = parse(html, None);
+        let [Block::Code(first), Block::Code(second)] = &doc.blocks[..] else {
+            panic!("{:?}", doc.blocks);
+        };
+        assert_eq!(
+            first.tokens,
+            [(0..3, Token::Keyword), (8..9, Token::Number)]
+        );
+        assert_eq!(second, &Code::from("plain"));
     }
 
     #[test]

@@ -21,6 +21,31 @@ pub(crate) const MANTLE: Color = Color::Rgb(0x29, 0x2c, 0x3c);
 pub(crate) const ACCENT: Color = MAUVE;
 pub(crate) const LINK: Color = BLUE;
 pub(crate) const CODE: Color = GREEN;
+pub(crate) const PEACH: Color = Color::Rgb(0xef, 0x9f, 0x76);
+pub(crate) const YELLOW: Color = Color::Rgb(0xe5, 0xc8, 0x90);
+pub(crate) const TEAL: Color = Color::Rgb(0x81, 0xc8, 0xbe);
+pub(crate) const PINK: Color = Color::Rgb(0xf4, 0xb8, 0xe4);
+
+/// A word of code in its colour, as Catppuccin gives them to an editor.
+pub(crate) fn token(token: vr_core::doc::Token) -> Style {
+    use vr_core::doc::Token;
+    let colour = match token {
+        Token::Keyword => MAUVE,
+        Token::Type => YELLOW,
+        Token::Function => BLUE,
+        Token::Builtin | Token::Deleted => RED,
+        Token::Property => TEAL,
+        Token::String | Token::Inserted => GREEN,
+        Token::Number | Token::Constant => PEACH,
+        Token::Comment | Token::Punctuation => OVERLAY2,
+        Token::Preprocessor => PINK,
+        Token::Operator => SKY,
+    };
+    match token {
+        Token::Comment => Style::new().fg(colour).add_modifier(Modifier::ITALIC),
+        _ => Style::new().fg(colour),
+    }
+}
 pub(crate) const WARN: Color = RED;
 
 /// The window's own colours, under everything.
