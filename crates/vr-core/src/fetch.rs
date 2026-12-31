@@ -271,22 +271,40 @@ impl Client {
             return Ok((page.url, fetched));
         }
         let base = Url::parse(&page.url).unwrap_or(start);
+        // The feeds the page names come first. Then, from an article, the ones its site's
+        // front page names, and the usual places at the site's root: beside an article the
+        // usual places hold the feed of its comments, which is the last thing to try.
         let mut candidates = discover(&String::from_utf8_lossy(&page.bytes), &base);
-        // The guesses are tried beside the page, then at the site's root.
-        for guess in GUESSES {
-            candidates.extend(base.join(guess).ok());
-            candidates.extend(base.join(&format!("/{guess}")).ok());
+        let front = base.join("/").ok().filter(|front| *front != base);
+        if let Some(front) = &front
+            && let Ok(Some(page)) = self.get(front.as_str(), FEEDS, None, None)
+        {
+            candidates.extend(discover(&String::from_utf8_lossy(&page.bytes), front));
         }
+        let at_root = GUESSES.iter().map(|guess| base.join(&format!("/{guess}")));
+        let beside = GUESSES.iter().map(|guess| base.join(guess));
+        candidates.extend(at_root.chain(beside).flatten());
         let mut tried = std::collections::HashSet::new();
         for candidate in candidates {
             if !tried.insert(candidate.clone()) {
                 continue;
             }
-            if let Ok(Outcome::Fetched(fetched)) = self.fetch(candidate.as_str(), None, None) {
+            if let Ok(Outcome::Fetched(fetched)) = self.fetch(candidate.as_str(), None, None)
+                && !is_comments(fetched.title.as_deref())
+            {
                 return Ok((candidate.to_string(), fetched));
             }
         }
         Err(FetchError::NoFeed(base.to_string()))
+    }
+}
+
+/// Whether a feed's title says it's of comments and not of posts, as WordPress names the feed
+/// beside each article "Comments on: …" and a site's "… Comments Feed".
+fn is_comments(title: Option<&str>) -> bool {
+    let title = title.unwrap_or("").trim().to_lowercase();
+    title.starts_with("comments on") || title.starts_with("comments for") || {
+        title.ends_with("comments feed") || title.ends_with("comments")
     }
 }
 
@@ -333,6 +351,8 @@ pub fn discover(html: &str, base: &Url) -> Vec<Url> {
             let kind = link.value().attr("type").unwrap_or("").to_ascii_lowercase();
             kind.contains("rss") || kind.contains("atom") || kind.contains("feed+json")
         })
+        // A page's comments have a feed too, which isn't the one meant.
+        .filter(|link| !is_comments(link.value().attr("title")))
         .filter_map(|link| base.join(link.value().attr("href")?).ok())
         .collect()
 }
@@ -642,6 +662,21 @@ mod tests {
             "<iframe src=\"x\"></iframe><p>{words}</p>"
         )));
         assert!(!is_video("<p>Short, with nothing to watch.</p>"));
+    }
+
+    #[test]
+    fn a_feed_of_comments_is_not_the_one_meant() {
+        let base = Url::parse("https://w.example/2026/an-article/").unwrap();
+        let html = r#"<head>
+            <link rel="alternate" type="application/rss+xml" title="W &raquo; An Article Comments Feed" href="feed/">
+            <link rel="alternate" type="application/rss+xml" title="W &raquo; Feed" href="/feed/">
+            </head>"#;
+        let found: Vec<String> = discover(html, &base).iter().map(Url::to_string).collect();
+        assert_eq!(found, ["https://w.example/feed/"]);
+        assert!(is_comments(Some("Comments on: An Article")));
+        assert!(is_comments(Some("Comments for W")));
+        assert!(!is_comments(Some("W")));
+        assert!(!is_comments(None));
     }
 
     #[test]
