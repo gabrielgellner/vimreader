@@ -70,7 +70,11 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 - `Space` is the leader key. `Space Space` goes a page down, as `C-f` does.
 - `zt`, `zz` and `zb` put the cursor's line at the window's top, middle and bottom.
 - `:set nu rnu` numbers the lines down the left, counted from the cursor as in Vim, in a post and
-  in the outline. `:set nonu nornu` takes them away. What's set is kept.
+  in the outline. `:set nonu nornu` takes them away. What's set is kept. Until `rnu` is set one way
+  or the other, the outline is numbered from the cursor and a post isn't.
+- In the outline `l` on a subscription opens it a level, from its name alone to its latest posts
+  to all of them, and `h` shuts it a level. On a post `l` reads it and `h` goes to its
+  subscription.
 - `Tab` and `S-Tab` go to the next and the previous link, and the bottom line shows where it goes.
 - `Enter` reads the link here, with the article taken out of its page. `C-o` comes back and `C-i`
   goes forward again.
