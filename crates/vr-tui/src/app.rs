@@ -72,13 +72,10 @@ const HELP: &[(&str, &str)] = &[
         "H M L",
         "to the top, middle, bottom of what the window shows",
     ),
+    ("Enter", "read the post"),
     (
-        "l Enter",
-        "read the post; on a subscription, open it a level: its latest posts, then all",
-    ),
-    (
-        "h",
-        "to the post's subscription; on a subscription, shut it a level",
+        "l h",
+        "show more of the blog the cursor is in, or less: its name, its latest posts, all",
     ),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
@@ -2788,38 +2785,34 @@ impl App {
             (None, KeyCode::Char('G')) => self.jump_to(usize::MAX),
             (None, KeyCode::Char('<')) => self.move_level(true)?,
             (None, KeyCode::Char('>')) => self.move_level(false)?,
+            // Enter reads a post. On a subscription it opens it a level, as l does.
+            (None, KeyCode::Enter) if matches!(self.rows.get(self.cursor), Some(Row::Post(..))) => {
+                if let Some(&Row::Post(feed, post)) = self.rows.get(self.cursor) {
+                    let id = self.feeds[feed].posts[post].id;
+                    let from_shelf = self.feeds[feed].feed.id == SHELF;
+                    self.open_post(id)?;
+                    self.from_shelf = from_shelf;
+                }
+            }
+            // l and h are for how much of a blog is shown, from anywhere in it: its name
+            // alone, its latest posts, all of them. They never open a post.
             (None, KeyCode::Char('l') | KeyCode::Enter | KeyCode::Right) => {
-                match self.rows.get(self.cursor) {
-                    Some(&Row::Post(feed, post)) => {
-                        let id = self.feeds[feed].posts[post].id;
-                        let from_shelf = self.feeds[feed].feed.id == SHELF;
-                        self.open_post(id)?;
-                        self.from_shelf = from_shelf;
-                    }
-                    // A level further open: its latest posts, then all of them.
-                    Some(&Row::Feed(feed)) => match self.fold(feed) {
-                        Fold::Closed => self.set_fold(Fold::Recent),
-                        Fold::Recent | Fold::All => self.set_fold(Fold::All),
-                    },
+                match self.feed_under().map(|feed| self.fold(feed)) {
+                    Some(Fold::Closed) => self.set_fold(Fold::Recent),
+                    Some(Fold::Recent | Fold::All) => self.set_fold(Fold::All),
                     None => {}
                 }
             }
-            (None, KeyCode::Char('h') | KeyCode::Left) => match self.rows.get(self.cursor) {
-                Some(&Row::Post(feed, _)) => {
-                    let id = self.feeds[feed].feed.id;
-                    self.rebuild(Some(Under::Feed(id)));
-                }
-                // A level further shut: from all its posts to its latest, then to its name
-                // alone. A blog with no more posts than its latest has one level to shut.
-                Some(&Row::Feed(feed)) => {
+            (None, KeyCode::Char('h') | KeyCode::Left) => {
+                if let Some(feed) = self.feed_under() {
+                    // A blog with no more posts than its latest has one level to shut.
                     let more = self.feeds[feed].posts.len() > RECENT;
                     match self.fold(feed) {
                         Fold::All if more => self.set_fold(Fold::Recent),
                         _ => self.set_fold(Fold::Closed),
                     }
                 }
-                None => {}
-            },
+            }
             (None, KeyCode::Char('o')) => {
                 let url = self.rows.get(self.cursor).and_then(|&row| match row {
                     Row::Feed(feed) => self.feeds[feed].feed.site_url.clone(),
@@ -4312,6 +4305,14 @@ mod tests {
         keys(&mut app, "ggh");
         assert_eq!(app.rows.len(), 2 + 5);
         keys(&mut app, "lJ");
+        // From a post too: l and h are for its blog, and neither reads it.
+        keys(&mut app, "jh");
+        assert!(app.reader.is_none());
+        assert_eq!((app.rows.len(), app.cursor), (2 + 1 + 3, 3));
+        keys(&mut app, "l");
+        assert!(app.reader.is_none());
+        assert_eq!((app.rows.len(), app.cursor), (2 + 1 + 5, 3));
+        keys(&mut app, "k");
         keys(&mut app, "jjzc");
         assert_eq!(app.rows, [Row::Feed(0), Row::Post(0, 0), Row::Feed(1)]);
         assert_eq!(
@@ -4346,7 +4347,7 @@ mod tests {
     #[test]
     fn reading_marks_the_post_and_remembers_the_place() {
         let mut app = app();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         let first = screen(&mut app);
         assert_eq!(first[0].trim(), "Quiet thoughts");
         assert!(first[1].contains("Quiet · "), "{first:?}");
@@ -4362,7 +4363,7 @@ mod tests {
         assert_eq!(app.rows[app.cursor], Row::Post(1, 0));
         assert!(app.store.post(id).unwrap().unwrap().position > 0.0);
 
-        keys(&mut app, "l");
+        keys(&mut app, "\n");
         let again = screen(&mut app);
         assert_eq!(
             again[3].trim(),
@@ -4385,7 +4386,7 @@ mod tests {
     #[test]
     fn the_next_post_in_the_blog() {
         let mut app = app();
-        keys(&mut app, "Jjl]b");
+        keys(&mut app, "Jj\n]b");
         assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Busy 2");
         keys(&mut app, "[b[b");
         assert_eq!(app.reader.as_ref().unwrap().post.head.title, "Busy 1");
@@ -4465,7 +4466,7 @@ mod tests {
         };
         subscribe(&mut store, "https://teasers.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         let id = app.feeds[0].posts[0].id;
         assert!(
             app.fetching.contains(&id),
@@ -4509,7 +4510,7 @@ mod tests {
             app.store.post(id).unwrap().unwrap().full_html.is_some(),
             "kept for next time"
         );
-        keys(&mut app, "l");
+        keys(&mut app, "\n");
         assert!(
             screen(&mut app)
                 .iter()
@@ -4531,7 +4532,7 @@ mod tests {
         subscribe(&mut store, "https://charts.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
         app.set_cell((10, 20));
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         assert!(
             screen(&mut app)
                 .iter()
@@ -4600,7 +4601,7 @@ mod tests {
         };
         subscribe(&mut store, "https://linker.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         screen(&mut app);
         app
     }
@@ -4808,7 +4809,7 @@ mod tests {
         };
         subscribe(&mut store, "https://long.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         let height = screen(&mut app).len() - 1;
         let top = |app: &App| app.reader.as_ref().unwrap().top;
         // Paragraph 10 is on line 21, counting from none.
@@ -4884,7 +4885,7 @@ mod tests {
         };
         subscribe(&mut store, "https://noted.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         let shown = screen(&mut app);
         assert_eq!(shown[3].trim(), "Said.¹ Again.²");
         assert!(
@@ -4995,7 +4996,7 @@ mod tests {
         assert_eq!(app.cursor, cursor);
 
         // Left in the middle of a post, it opens in that post at that line.
-        keys(&mut app, "l12j");
+        keys(&mut app, "\n12j");
         screen(&mut app);
         let (title, line) = {
             let reader = app.reader.as_ref().unwrap();
@@ -5059,7 +5060,7 @@ mod tests {
         };
         subscribe(&mut store, "https://boxed.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         screen(&mut app);
         keys(&mut app, "5j");
         let shown = screen(&mut app);
@@ -5191,7 +5192,7 @@ mod tests {
         assert_eq!(app.status, "the shelf isn't a subscription");
 
         // Opened from the shelf and read to its end, it's gone from it. This one is short.
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         assert_eq!(app.reader.as_ref().unwrap().post.head.id, post.id);
         screen(&mut app);
         keys(&mut app, "q");
@@ -5807,7 +5808,7 @@ mod tests {
         };
         subscribe(&mut store, "https://headed.example/feed", &fetched, None).unwrap();
         let mut app = App::new(store, Jobs::new()).unwrap();
-        keys(&mut app, "jl");
+        keys(&mut app, "j\n");
         screen(&mut app);
         let on = |app: &mut App| {
             let shown = screen(app);
