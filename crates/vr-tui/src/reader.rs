@@ -133,6 +133,8 @@ impl Reader {
             url: Some(url.clone()),
             published: 0,
             read: true,
+            words: None,
+            stub: false,
         };
         let post = Post {
             head,
