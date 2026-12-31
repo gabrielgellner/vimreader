@@ -7,12 +7,14 @@
 //! - [`subs`]: `feeds.toml`, the subscriptions as a file to edit by hand.
 //! - [`elsewhere`]: the sites the subscribed blogs link to, counted from their posts.
 //! - [`taste`]: what the reader's ratings say about a link not yet read.
+//! - [`math`]: an equation's TeX as text a terminal can show.
 //! - [`doc`]: a post's HTML as headings, paragraphs, quotes, lists, code and images.
 
 pub mod dict;
 pub mod doc;
 pub mod elsewhere;
 pub mod fetch;
+pub mod math;
 pub mod opml;
 pub mod store;
 pub mod subs;

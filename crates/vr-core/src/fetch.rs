@@ -353,7 +353,8 @@ pub fn extract_article(html: &str, url: &str) -> Result<Article, FetchError> {
         keep_classes: true,
         ..Default::default()
     };
-    let article = dom_smoothie::Readability::new(html, Some(url), Some(config.clone()))
+    let html = &keeping_equations(html);
+    let article = dom_smoothie::Readability::new(html.as_str(), Some(url), Some(config.clone()))
         .map_err(none)?
         .parse()
         .map_err(none)?;
@@ -374,6 +375,36 @@ pub fn extract_article(html: &str, url: &str) -> Result<Article, FetchError> {
         title: article.title,
         html: content,
     })
+}
+
+/// A page with its equations where taking the article out won't lose them. A picture of one
+/// in an `object`, and one in a script for MathJax, would both be dropped with every other
+/// object and script: each is made a `span` that says what it was.
+fn keeping_equations(html: &str) -> String {
+    let mut kept = html
+        .replace("<object ", "<span data-was=\"object\" ")
+        .replace("</object>", "</span>");
+    let open = "<script type=\"math/tex";
+    while let Some(at) = kept.find(open) {
+        let rest = &kept[at..];
+        let (Some(tag), Some(end)) = (rest.find('>'), rest.find("</script>")) else {
+            break;
+        };
+        if tag > end {
+            break;
+        }
+        let kind = rest[open.len() - "math/tex".len()..tag].trim_end_matches('"');
+        // What it holds is text, whatever signs are in it.
+        let tex = rest[tag + 1..end]
+            .replace("% <![CDATA[", "")
+            .replace("%]]>", "")
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let span = format!("<span data-was=\"{kind}\">{tex}</span>");
+        kept.replace_range(at..at + end + "</script>".len(), &span);
+    }
+    kept
 }
 
 fn words_in(html: &str) -> usize {
@@ -766,6 +797,34 @@ mod tests {
         // One block is left as it was taken.
         let one = "<div class=\"post\"><p>Only this.</p></div>";
         assert_eq!(parts_of(one, one), None);
+    }
+
+    #[test]
+    fn an_article_keeps_its_equations() {
+        let words = "Words enough for this to be taken for the article of the page it is on. ";
+        let page = format!(
+            "<html><head><title>A post</title></head><body><article><p>{}</p>
+             <p>We have <object class=\"latex-math\" data=\"/a.svg\" type=\"image/svg+xml\">N</object>
+             samples, and <script type=\"math/tex\">a < b</script> holds. {}</p>
+             <p>{}</p></article></body></html>",
+            words.repeat(4),
+            words.repeat(4),
+            words.repeat(4)
+        );
+        let article = extract_article(&page, "https://a.example/post").unwrap();
+        let doc = doc::parse(&article.html, None);
+        let text: String = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                doc::Block::Paragraph(inlines) => Some(inlines),
+                _ => None,
+            })
+            .flatten()
+            .filter(|inline| inline.style.math)
+            .map(|inline| format!("[{}]", inline.text))
+            .collect();
+        assert_eq!(text, "[N][a < b]");
     }
 
     #[test]
