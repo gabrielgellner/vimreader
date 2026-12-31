@@ -8,12 +8,16 @@ use ego_tree::{NodeId, NodeRef};
 use scraper::{Html, Node};
 use url::Url;
 
+use crate::math;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
     pub strike: bool,
+    /// Mathematics, set in a line of text.
+    pub math: bool,
 }
 
 /// A run of text in one style. A run of `"\n"` alone is a line break.
@@ -154,6 +158,11 @@ pub enum Block {
     },
     /// Rows of cells, each cell as plain text.
     Table(Vec<Vec<String>>),
+    /// An equation set apart: the lines it takes, and the one line it is where they don't fit.
+    Math {
+        rows: Vec<String>,
+        flat: String,
+    },
     /// A box that opens: what it's called, and what's in it.
     Details {
         summary: Vec<Inline>,
@@ -389,11 +398,57 @@ impl Doc {
                         .flatten()
                         .map(|cell| cell.split_whitespace().count())
                         .sum(),
-                    Block::Image { .. } | Block::Rule => 0,
+                    Block::Image { .. } | Block::Rule | Block::Math { .. } => 0,
                 })
                 .sum()
         }
         count(&self.blocks) + self.notes.iter().map(|note| count(note)).sum::<usize>()
+    }
+}
+
+/// MathML that doesn't say what it was written as, as the TeX it would have been.
+fn tex_of(node: NodeRef<Node>) -> String {
+    let Some(element) = node.value().as_element() else {
+        let text = node.value().as_text().map_or("", |text| &text[..]);
+        return text
+            .split_whitespace()
+            .map(math::escaped)
+            .collect::<Vec<_>>()
+            .join(" ");
+    };
+    let parts: Vec<String> = node
+        .children()
+        .filter(|child| child.value().is_element())
+        .map(|child| format!("{{{}}}", tex_of(child)))
+        .collect();
+    let part = |at: usize| parts.get(at).cloned().unwrap_or_default();
+    let all = || node.children().map(tex_of).collect::<String>();
+    match element.name() {
+        "annotation" | "annotation-xml" | "mphantom" => String::new(),
+        "mfrac" => format!("\\frac{}{}", part(0), part(1)),
+        "msqrt" => format!("\\sqrt{{{}}}", all()),
+        "mroot" => format!("\\sqrt[{}]{}", part(1).trim_matches(['{', '}']), part(0)),
+        "msup" | "mover" => format!("{}^{}", part(0), part(1)),
+        "msub" | "munder" => format!("{}_{}", part(0), part(1)),
+        "msubsup" | "munderover" => format!("{}_{}^{}", part(0), part(1), part(2)),
+        "mtext" => format!("\\text{{{}}}", collapsed_text(node)),
+        "mspace" => " ".to_string(),
+        "mtable" => format!("\\begin{{matrix}}{}\\end{{matrix}}", all()),
+        "mtr" => format!("{}\\\\", parts.join("&")),
+        "mo" => {
+            let sign = collapsed_text(node);
+            match sign.as_str() {
+                "∑" => "\\sum".to_string(),
+                "∏" => "\\prod".to_string(),
+                "=" | "<" | ">" | "≤" | "≥" | "≠" | "≈" | "∈" | "→" | "⇒" | "≡" => {
+                    format!(" {sign} ")
+                }
+                // Signs that are there for a machine to read.
+                "\u{2061}" | "\u{2062}" | "\u{2063}" | "\u{2064}" => String::new(),
+                _ => math::escaped(&sign),
+            }
+        }
+        _ => all(),
     }
 }
 
@@ -584,14 +639,66 @@ impl Reader<'_> {
         for child in node.children() {
             let element = match child.value() {
                 Node::Text(text) => {
-                    flow.text(text, style, link);
+                    self.text(text, flow, style, link);
                     continue;
                 }
                 Node::Element(element) => element,
                 _ => continue,
             };
             let name = element.name();
+            let classes = element.attr("class").unwrap_or_default();
+            let was = element.attr("data-was").unwrap_or_default();
             match name {
+                // An equation as MathML, which mostly says what it was written as.
+                "math" => {
+                    let written = child.descendants().find(|node| {
+                        let element = node.value().as_element();
+                        element.is_some_and(|e| {
+                            e.name() == "annotation"
+                                && e.attr("encoding") == Some("application/x-tex")
+                        })
+                    });
+                    let tex = match written {
+                        Some(written) => collapsed_text(written),
+                        None => tex_of(child),
+                    };
+                    let apart = element.attr("display") == Some("block");
+                    self.math(&tex, apart, flow, style, link);
+                }
+                // What KaTeX draws for the eye is the same equation again.
+                _ if classes
+                    .split_whitespace()
+                    .any(|class| class == "katex-html") => {}
+                // An equation as MathJax is handed it, in a script.
+                "script" | "span"
+                    if element.attr("type").unwrap_or(was).starts_with("math/tex") =>
+                {
+                    let kind = element.attr("type").unwrap_or(was);
+                    let tex = collapsed_text(child);
+                    self.math(&tex, kind.contains("display"), flow, style, link);
+                }
+                // An equation as a picture, with what it was written as for those who can't
+                // see it.
+                "object" | "span"
+                    if (name == "object" || was == "object")
+                        && element.attr("type") == Some("image/svg+xml")
+                        && math::looks_written(&collapsed_text(child), classes) =>
+                {
+                    self.math(&collapsed_text(child), false, flow, style, link);
+                }
+                "img"
+                    if classes.split_whitespace().any(|class| {
+                        matches!(
+                            class,
+                            "latex" | "math" | "tex" | "mwe-math-fallback-image-inline"
+                        ) || class.starts_with("mwe-math")
+                    }) && element
+                        .attr("alt")
+                        .is_some_and(|alt| !alt.trim().is_empty()) =>
+                {
+                    let apart = classes.contains("display");
+                    self.math(element.attr("alt").unwrap_or(""), apart, flow, style, link);
+                }
                 _ if is_hidden(name) => {}
                 // A note that's cited is shown where it's cited, and not here.
                 _ if self.cited.notes.contains(&child.id()) => {}
@@ -835,6 +942,41 @@ impl Reader<'_> {
                 _ => self.walk(child, flow, style, link),
             }
         }
+    }
+
+    /// An equation, in the line being read or as a block of its own. What it's written
+    /// between says which, when it's between anything.
+    fn math(&mut self, tex: &str, apart: bool, flow: &mut Flow, style: Style, link: Option<usize>) {
+        let (tex, said) = math::unwrapped(tex);
+        if tex.is_empty() {
+            return;
+        }
+        let flat = math::inline(tex);
+        let rows = math::display(tex);
+        if said.unwrap_or(apart) && !rows.is_empty() {
+            flow.flush();
+            flow.blocks.push(Block::Math { rows, flat });
+        } else {
+            let style = Style {
+                math: true,
+                ..style
+            };
+            flow.text(&flat, style, link);
+        }
+    }
+
+    /// Text, with the equations written in it as MathJax is left them: between `\(` and
+    /// `\)`, `\[` and `\]`, or dollar signs.
+    fn text(&mut self, text: &str, flow: &mut Flow, style: Style, link: Option<usize>) {
+        let mut rest = text;
+        // Code is as it's written, signs and all.
+        let found = |rest| math::written_in(rest).filter(|_| !style.code);
+        while let Some((before, tex, after)) = found(rest) {
+            flow.text(before, style, link);
+            self.math(tex, false, flow, style, link);
+            rest = after;
+        }
+        flow.text(rest, style, link);
     }
 
     /// A node's children as blocks of their own, for a quote or a list's item.
@@ -1193,6 +1335,61 @@ mod tests {
                 ]),
             ]
         );
+    }
+
+    #[test]
+    fn equations_are_read_however_a_page_carries_them() {
+        // What each block's text comes to.
+        let read = |html: &str| -> Vec<String> {
+            let blocks = parse(html, None).blocks;
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::Paragraph(inlines) => {
+                        inlines.iter().map(|inline| &inline.text[..]).collect()
+                    }
+                    Block::Math { rows, .. } => format!("apart: {}", rows.join(" / ")),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        // MathJax's marks, left in the text.
+        assert_eq!(
+            read(r"<p>So \(x_1 \leq y\) and $z^2$, for $5 or $10.</p>"),
+            ["So x₁ ≤ y and z², for $5 or $10."]
+        );
+        assert_eq!(
+            read(r"<p>Then</p><p>\[ a = \frac{b}{c} \]</p>")[1],
+            "apart:      b / a = ─── /      c"
+        );
+        assert_eq!(read("<p>And $$E = mc^2$$</p>"), ["And", "apart: E = mc²"]);
+        // KaTeX: the equation as MathML with what it was written as, and again for the eye.
+        let katex = r#"<p>Take <span class="katex"><span class="katex-mathml"><math><semantics>
+            <mrow><mi>x</mi></mrow><annotation encoding="application/x-tex">\alpha^2</annotation>
+            </semantics></math></span><span class="katex-html" aria-hidden="true">α2</span></span>.</p>"#;
+        assert_eq!(read(katex), ["Take α²."]);
+        // MathML alone.
+        let mathml = "<p>Is <math><mfrac><mn>1</mn><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow>\
+            </mfrac><mo>=</mo><msup><mi>x</mi><mn>2</mn></msup></math></p>";
+        assert_eq!(read(mathml), ["Is 1/(n+1) = x²"]);
+        // A script for MathJax, a picture in an object, and a picture with its TeX beside it.
+        assert_eq!(
+            read(r#"<p>Here <script type="math/tex">\pi r^2</script></p>"#),
+            ["Here π r²"]
+        );
+        let object = r#"<p>With <object class="latex-math" data="/m.svg" type="image/svg+xml">N</object>
+            samples.</p><object data="/n.svg" type="image/svg+xml">\[x[n]\]</object>"#;
+        assert_eq!(read(object), ["With N samples.", "apart: x[n]"]);
+        assert_eq!(
+            read(r#"<p>Or <img class="latex" src="/l.png" alt="\sqrt{2}"></p>"#),
+            ["Or √2"]
+        );
+        // Code is left as it's written.
+        let code = parse(r"<p><code>\(x\)</code></p>", None).blocks;
+        let Block::Paragraph(inlines) = &code[0] else {
+            panic!("{code:?}")
+        };
+        assert_eq!(inlines[0].text, r"\(x\)");
     }
 
     #[test]

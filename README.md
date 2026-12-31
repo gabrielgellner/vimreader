@@ -80,6 +80,11 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   cited are taken out of the post's end.
 - Code is coloured where the page's own highlighter has marked its keywords, strings and
   comments, as Pygments, Chroma, Rouge, highlight.js and Prism do when they run on the server.
+- Equations are set in Unicode. In a line of text one is a line: `x_{n+1}` is `xₙ₊₁` and
+  `\frac{a}{b}` is `a/b`. Set apart it has room: a fraction is stacked, a sum has its limits over
+  and under it, a matrix is rows and columns between tall brackets. They're read from TeX left in
+  the text for MathJax (`\(…\)`, `\[…\]`, `$…$`), from KaTeX and MathML, and from pictures of
+  equations that carry what they were written as.
 - A box that opens (`<details>`) is shut, with `▸` before its summary. `za` or `Enter` on its line
   opens it.
 - `gl` lists the page's links: `Enter` reads one here, `o` opens it in the browser, `y` copies its

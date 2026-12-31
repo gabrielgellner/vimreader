@@ -301,6 +301,34 @@ impl Page<'_> {
                         rest,
                     );
                 }
+                Block::Math { rows, flat } => {
+                    // Set in from the text, as it takes its lines. Where the window is too
+                    // narrow for them it's the one line, wrapped as text is.
+                    let style = Style::new().fg(theme::MATH);
+                    let wide = rows.iter().map(|row| row.width()).max().unwrap_or(0);
+                    let set = match wide + 4 <= room {
+                        true => Wrapped {
+                            rows: rows
+                                .iter()
+                                .map(|row| vec![Span::styled(format!("    {row}"), style)])
+                                .collect(),
+                            links: Vec::new(),
+                        },
+                        false => {
+                            let inline = Inline {
+                                text: flat.clone(),
+                                style: vr_core::doc::Style {
+                                    math: true,
+                                    ..Default::default()
+                                },
+                                link: None,
+                                note: None,
+                            };
+                            wrap_marked(&[inline], room, Style::new())
+                        }
+                    };
+                    self.rows(set, first, rest);
+                }
                 Block::Image { src, .. } if self.pictures.contains_key(src) => {
                     let placed = self.pictures[src];
                     let columns = placed.columns.min(room);
@@ -371,6 +399,9 @@ fn style_of(inline: &Inline, base: Style) -> Style {
     }
     if inline.style.code {
         style = style.fg(theme::CODE);
+    }
+    if inline.style.math {
+        style = style.fg(theme::MATH);
     }
     if inline.link.is_some() {
         style = style.fg(theme::LINK).add_modifier(Modifier::UNDERLINED);

@@ -21,6 +21,8 @@ pub(crate) const MANTLE: Color = Color::Rgb(0x29, 0x2c, 0x3c);
 pub(crate) const ACCENT: Color = MAUVE;
 pub(crate) const LINK: Color = BLUE;
 pub(crate) const CODE: Color = GREEN;
+/// Mathematics, in a line of text and set apart.
+pub(crate) const MATH: Color = YELLOW;
 pub(crate) const PEACH: Color = Color::Rgb(0xef, 0x9f, 0x76);
 pub(crate) const YELLOW: Color = Color::Rgb(0xe5, 0xc8, 0x90);
 pub(crate) const TEAL: Color = Color::Rgb(0x81, 0xc8, 0xbe);
