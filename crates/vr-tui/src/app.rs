@@ -188,7 +188,8 @@ const HELP: &[(&str, &str)] = &[
         ":search <words>",
         "every post with the words, the best match first",
     ),
-    ("q Esc", "back, or quit"),
+    ("q Esc", "back"),
+    (":q", "quit"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2621,7 +2622,9 @@ impl App {
                 self.filter.clear();
                 self.rebuild(self.under());
             }
-            (None, KeyCode::Char('q')) => self.quit = true,
+            // q comes back from things, and here there's nothing to come back from: leaving
+            // is said outright, so a q too many doesn't shut the reader.
+            (None, KeyCode::Char('q')) => self.status = ":q to quit".to_string(),
             _ => {}
         }
         Ok(())
@@ -4105,6 +4108,10 @@ mod tests {
         keys(&mut app, ":unsubscribe\n");
         assert_eq!(app.status, "unsubscribed from Quiet");
         assert_eq!(app.feeds.len(), 1);
+        // In the outline q alone doesn't leave, and :q does.
+        keys(&mut app, "q");
+        assert!(!app.quit);
+        assert_eq!(app.status, ":q to quit");
         keys(&mut app, ":q\n");
         assert!(app.quit);
     }
