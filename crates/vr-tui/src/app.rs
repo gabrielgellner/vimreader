@@ -22,6 +22,7 @@ use vr_core::fetch::{Fetched, NewPost, Outcome};
 use vr_core::opml;
 use vr_core::store::{Feed, Hit, Level, PostHead, Store, StoreError};
 use vr_core::subs::{Entry, FeedsFile, Source, is_muted};
+use vr_core::taste::{self, Rated, Taste};
 
 use crate::graphics;
 use crate::hints::{self, Menu, Place as KeyPlace};
@@ -105,6 +106,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "S",
         "put the post on the shelf to read later, or take it off; in a post too",
+    ),
+    (
+        "+ -",
+        "like the post, or not, or take it back: the queue is ordered by these; :why says how",
     ),
     ("m  o", "mark read or not; open in the browser"),
     ("r  /", "fetch every subscription; search, Esc to clear"),
@@ -294,6 +299,10 @@ pub struct App {
     syncing: HashMap<String, Entry>,
     /// The addresses being looked up to try and not to subscribe to for good.
     trying: HashSet<String>,
+    /// What was said of each link that has been rated, by address, and what the ratings say
+    /// of one that hasn't.
+    rated: HashMap<String, bool>,
+    taste: Taste,
     /// The entries of this sync that no feed was found for.
     not_found: Vec<String>,
     /// The posts whose pages are being fetched, and those whose pages gave no article.
@@ -532,6 +541,8 @@ impl App {
             feeds_file: None,
             syncing: HashMap::new(),
             trying: HashSet::new(),
+            rated: HashMap::new(),
+            taste: Taste::default(),
             not_found: Vec::new(),
             fetching: Default::default(),
             no_article: Default::default(),
@@ -550,6 +561,7 @@ impl App {
                 .map(|value| value.as_deref() == Some("on"))
         };
         (app.number, app.relative) = (on("number")?, on("relativenumber")?);
+        app.learn()?;
         app.reload()?;
         app.restore()?;
         Ok(app)
@@ -1088,9 +1100,21 @@ impl App {
                                 .collect();
                             fetched.posts.retain(|post| {
                                 post.url.as_deref().is_none_or(|url| {
-                                    !opened.contains(url) && !mine.contains(&host_of(url))
+                                    !opened.contains(url)
+                                        && !mine.contains(&host_of(url))
+                                        && self.rated.get(url) != Some(&false)
                                 })
                             });
+                            // With ratings enough, what they speak for comes first and what
+                            // they speak against last. The rest keeps its order.
+                            if self.taste.has_a_say() {
+                                let score = |post: &NewPost| {
+                                    let site = post.url.as_deref().map(host_of);
+                                    let site = site.unwrap_or_default();
+                                    self.taste.score(&site, &post.title)
+                                };
+                                fetched.posts.sort_by(|a, b| score(b).total_cmp(&score(a)));
+                            }
                         }
                         let title = title.or(fetched.title).unwrap_or_else(|| host_of(&input));
                         // What was being read is put by, with the way back from it, for q in
@@ -1567,6 +1591,7 @@ impl App {
             KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 KeyCode::Char(match c {
                     '/' => '?',
+                    '=' => '+',
                     ';' => ':',
                     '[' => '{',
                     ',' => '<',
@@ -1735,7 +1760,7 @@ impl App {
                 }
                 _ if self.links.is_some() => self.key_in_links(code, control, prefix),
                 _ if self.reader.is_some() => self.key_in_reader(code, control, prefix)?,
-                _ if self.browsing.is_some() => self.key_in_browsing(code, control, prefix),
+                _ if self.browsing.is_some() => self.key_in_browsing(code, control, prefix)?,
                 _ if self.elsewhere.is_some() => self.key_in_elsewhere(code, control, prefix)?,
                 _ if self.results.is_some() => self.key_in_results(code, control, prefix)?,
                 _ => self.key_in_outline(code, control, prefix)?,
@@ -2046,6 +2071,82 @@ impl App {
     }
 
     /// Notes a link from a source as opened. Failing to is no reason not to open it.
+    /// Reads the ratings, and makes of them what's asked about links not yet rated.
+    fn learn(&mut self) -> Result<()> {
+        let rated = self.store.rated()?;
+        self.taste = Taste::learned(&rated);
+        self.rated = rated.into_iter().map(|one| (one.url, one.liked)).collect();
+        Ok(())
+    }
+
+    /// The address and title of what the cursor is on, where that's something to read: the
+    /// page being read, or a link in a source, or a post in the outline.
+    fn link_here(&self) -> Option<(String, String)> {
+        let post = |head: &PostHead| Some((head.url.clone()?, head.title.clone()));
+        if let Some(reader) = &self.reader {
+            return post(&reader.post.head);
+        }
+        if let Some(browsing) = &self.browsing {
+            let item = browsing.items.get(browsing.cursor)?;
+            return Some((item.url.clone()?, item.title.clone()));
+        }
+        match self.rows.get(self.cursor) {
+            Some(&Row::Post(feed, at)) => post(&self.feeds[feed].posts[at]),
+            _ => None,
+        }
+    }
+
+    /// Rates what the cursor is on. The same said twice takes it back.
+    fn rate(&mut self, liked: bool) -> Result<()> {
+        let Some((url, title)) = self.link_here() else {
+            self.status = "nothing here to rate".to_string();
+            return Ok(());
+        };
+        let rated = Rated {
+            site: host_of(&url),
+            url,
+            title,
+            liked,
+        };
+        let said = match self.rated.get(&rated.url) {
+            Some(&was) if was == liked => None,
+            _ => Some(liked),
+        };
+        self.store.set_rated(&rated, said, self.now)?;
+        self.learn()?;
+        let what = match said {
+            Some(true) => "liked",
+            Some(false) => "not liked",
+            None => "rating taken back",
+        };
+        // Until there are enough, it says how far off they are from being used.
+        self.status = match self.taste.has_a_say() {
+            true => what.to_string(),
+            false if self.taste.ratings() >= taste::ENOUGH => {
+                format!("{what}; the queue is ordered once there's one of each kind")
+            }
+            false => {
+                let more = taste::ENOUGH - self.taste.ratings();
+                format!("{what}; {more} more before the queue is ordered by them")
+            }
+        };
+        Ok(())
+    }
+
+    /// Says what the ratings make of what the cursor is on.
+    fn why(&mut self) {
+        let Some((url, title)) = self.link_here() else {
+            self.status = "nothing here to ask about".to_string();
+            return;
+        };
+        let said = match self.rated.get(&url) {
+            Some(true) => "you liked it; ",
+            Some(false) => "you didn't like it; ",
+            None => "",
+        };
+        self.status = format!("{said}{}", self.taste.why(&host_of(&url), &title));
+    }
+
     fn store_opened(&mut self, address: &str) {
         if let Err(error) = self.store.set_opened(address, self.now) {
             self.status = error.to_string();
@@ -2109,9 +2210,14 @@ impl App {
         clippy::match_same_arms,
         reason = "a prefix's stray second key is dropped before the plain keys are tried"
     )]
-    fn key_in_browsing(&mut self, code: KeyCode, control: bool, prefix: Option<char>) {
+    fn key_in_browsing(
+        &mut self,
+        code: KeyCode,
+        control: bool,
+        prefix: Option<char>,
+    ) -> Result<()> {
         let Some(browsing) = &mut self.browsing else {
-            return;
+            return Ok(());
         };
         let half = (browsing.height / 2).max(1) as isize;
         let at = browsing.cursor;
@@ -2159,6 +2265,8 @@ impl App {
                     self.try_out(address);
                 }
             }
+            (None, KeyCode::Char('+')) => self.rate(true)?,
+            (None, KeyCode::Char('-')) => self.rate(false)?,
             (None, KeyCode::Char('r')) if browsing.input == QUEUE => self.browse_queue(),
             (None, KeyCode::Char('r')) => {
                 let (title, input) = (browsing.title.clone(), browsing.input.clone());
@@ -2183,6 +2291,7 @@ impl App {
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Keys in the list of a page's links.
@@ -2606,6 +2715,8 @@ impl App {
                     self.move_by(1);
                 }
             }
+            (None, KeyCode::Char('+')) => self.rate(true)?,
+            (None, KeyCode::Char('-')) => self.rate(false)?,
             (None, KeyCode::Char('S')) => {
                 if let Some(&Row::Post(feed, post)) = self.rows.get(self.cursor) {
                     let id = self.feeds[feed].posts[post].id;
@@ -2783,6 +2894,8 @@ impl App {
                 let url = reader.post.head.url.clone();
                 self.browse(url);
             }
+            (None, KeyCode::Char('+')) => self.rate(true)?,
+            (None, KeyCode::Char('-')) => self.rate(false)?,
             (None, KeyCode::Char('S')) => {
                 // The post, and not a page a link led to from it.
                 match self.back.first().unwrap_or(reader) {
@@ -2913,6 +3026,7 @@ impl App {
                     (None, name) => self.status = format!("{name} what? :{name} <address>"),
                 }
             }
+            "why" => self.why(),
             "keep" => match self.feed_under().map(|feed| self.feeds[feed].feed.clone()) {
                 Some(feed) if feed.trial.is_some() => {
                     self.store.set_trial(feed.id, None)?;
@@ -2988,7 +3102,7 @@ impl App {
         } else if self.reader.is_some() {
             self.draw_reader(frame, body);
         } else if let Some(browsing) = &mut self.browsing {
-            browsing.draw(frame, list, self.now);
+            browsing.draw(frame, list, self.now, &self.rated);
             let (top, cursor) = (browsing.top, browsing.cursor);
             let numbers = list_numbers(top, cursor, browsing.items.len(), browsing.height, 1);
             frame.render_widget(Paragraph::new(numbers), gutter);
@@ -3119,8 +3233,10 @@ impl App {
                 let room = width.saturating_sub(4 + when.width() + 1);
                 // Read or not, a post looks the same: a list with some of its lines brighter
                 // than the rest is an inbox, with what's left in it to be dealt with.
+                let said = head.url.as_ref().and_then(|url| self.rated.get(url));
                 Line::from(vec![
-                    Span::raw("    "),
+                    Span::raw("  "),
+                    rating(said.copied()),
                     Span::raw(fit(&head.title, room)),
                     Span::styled(format!(" {when}"), theme::faint()),
                 ])
@@ -3538,7 +3654,7 @@ impl Browsing {
     }
 
     /// Draws a line for each link: its title, and the site it's on and its age at the right.
-    fn draw(&mut self, frame: &mut Frame, area: Rect, now: i64) {
+    fn draw(&mut self, frame: &mut Frame, area: Rect, now: i64, rated: &HashMap<String, bool>) {
         self.height = (area.height as usize).max(1);
         let off = SCROLL_OFF.min(self.height.saturating_sub(1) / 2);
         self.top = self.top.min(self.cursor.saturating_sub(off));
@@ -3552,8 +3668,10 @@ impl Browsing {
             let site = item.url.as_deref().map(host_of).unwrap_or_default();
             let when = item.published.map_or(String::new(), |at| age(now, at));
             let right = format!("  {site} {when:>3}");
-            let room = width.saturating_sub(right.width());
-            let title = match self.seen.contains(&index) {
+            let said = item.url.as_ref().and_then(|url| rated.get(url)).copied();
+            let room = width.saturating_sub(right.width() + 1);
+            // One that wasn't liked is as good as seen.
+            let title = match self.seen.contains(&index) || said == Some(false) {
                 true => theme::read(),
                 false => Style::new(),
             };
@@ -3561,6 +3679,7 @@ impl Browsing {
             let shown = fit(&item.title, room);
             let pad = " ".repeat(room.saturating_sub(shown.width()));
             let mut line = Line::from(vec![
+                rating(said),
                 Span::styled(format!("{shown}{pad}"), title),
                 Span::styled(right, theme::faint()),
             ]);
@@ -3570,14 +3689,18 @@ impl Browsing {
             lines.push(line);
         }
         if self.items.is_empty() {
-            lines.push(Line::styled("nothing there now", theme::faint()));
+            lines.push(Line::styled("  nothing there now", theme::faint()));
         }
-        let area = Rect {
-            x: area.x + 1,
-            width: area.width.saturating_sub(1),
-            ..area
-        };
         frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+/// The mark before a link that was rated, two columns wide, or the two left empty.
+fn rating(said: Option<bool>) -> Span<'static> {
+    match said {
+        Some(true) => Span::styled("+ ", Style::new().fg(theme::GREEN)),
+        Some(false) => Span::styled("- ", Style::new().fg(theme::RED)),
+        None => Span::raw("  "),
     }
 }
 
@@ -4969,6 +5092,88 @@ mod tests {
     }
 
     #[test]
+    fn ratings_order_the_queue_and_say_why() {
+        let mut app = app();
+        let link = |title: &str, site: &str| NewPost {
+            url: Some(format!("https://{site}/{}", title.replace(' ', "-"))),
+            ..post(title, title, 1, "")
+        };
+        let queue = |app: &mut App, posts: Vec<NewPost>| {
+            let done = Done::Browsed {
+                title: Some("For you".into()),
+                input: QUEUE.into(),
+                result: Ok((
+                    String::new(),
+                    Fetched {
+                        posts,
+                        ..Default::default()
+                    },
+                )),
+            };
+            app.browsing = None;
+            app.jobs.done_sender().send(done).unwrap();
+            while app.browsing.is_none() {
+                app.tick().unwrap();
+            }
+        };
+        let titles = |app: &App| -> Vec<String> {
+            let items = &app.browsing.as_ref().unwrap().items;
+            items.iter().map(|item| item.title.clone()).collect()
+        };
+        let first: Vec<NewPost> = (1..=4)
+            .map(|n| link(&format!("rust {n}"), "a.example"))
+            .chain((1..=4).map(|n| link(&format!("election {n}"), "b.example")))
+            .collect();
+        queue(&mut app, first.clone());
+        keys(&mut app, "+");
+        assert_eq!(
+            app.status,
+            "liked; 7 more before the queue is ordered by them"
+        );
+        // Said twice it's taken back, and the other way it's changed.
+        keys(&mut app, "+");
+        assert_eq!(
+            app.status,
+            "rating taken back; 8 more before the queue is ordered by them"
+        );
+        keys(&mut app, "-+j+j+j+j-j-j-j-");
+        assert_eq!(app.status, "not liked");
+        let shown = screen(&mut app);
+        assert!(shown[0].contains("+ rust 1"), "{shown:?}");
+        assert!(shown[7].contains("- election 4"), "{shown:?}");
+        keys(&mut app, ":why\n");
+        assert_eq!(
+            app.status,
+            "you didn't like it; liked 0 of 4 from b.example, 0 of 4 with “election”"
+        );
+        // The next queue has none of what wasn't liked, and what the ratings speak for first.
+        let mut next = first;
+        next.extend([
+            link("election news", "c.example"),
+            link("bread", "d.example"),
+            link("rust news", "e.example"),
+        ]);
+        queue(&mut app, next);
+        assert_eq!(
+            titles(&app),
+            [
+                "rust 1",
+                "rust 2",
+                "rust 3",
+                "rust 4",
+                "rust news",
+                "bread",
+                "election news"
+            ]
+        );
+        // A page being read is rated as its link is.
+        keys(&mut app, "4j\n-");
+        assert!(app.reader.is_some());
+        assert_eq!(app.status, "not liked");
+        assert_eq!(app.rated.get("https://e.example/rust-news"), Some(&false));
+    }
+
+    #[test]
     fn the_queue_leaves_out_what_was_opened_and_what_is_subscribed_to() {
         let mut app = app();
         let link = |name: &str, site: &str| NewPost {
@@ -5339,8 +5544,8 @@ mod tests {
         }
         let shown = screen(&mut app);
         // Numbered from the cursor's line, which has its place in the list.
-        assert!(shown[0].starts_with("1    Story 1"), "{shown:?}");
-        assert!(shown[1].starts_with("  1  Story 2"), "{shown:?}");
+        assert!(shown[0].starts_with("1     Story 1"), "{shown:?}");
+        assert!(shown[1].starts_with("  1   Story 2"), "{shown:?}");
         assert!(shown[0].contains("blog1.example"), "{shown:?}");
         assert!(
             shown.last().unwrap().contains(":browse — Hacker News"),

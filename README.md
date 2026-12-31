@@ -146,6 +146,14 @@ queue = ["philosophy", "jewish", "zig"]   # subjects or sources; every subject w
 newest links of each, dealt out in turn so none crowds the rest. Left out are muted links, links
 opened from any source before, and links to blogs already subscribed to.
 
+`+` on a link likes it and `-` doesn't, in a source's list, in the outline and while reading; the
+same key again takes it back. A link that wasn't liked isn't offered by the queue again. After
+eight ratings, with some of each kind, the queue is ordered by them: what they speak for first,
+what they speak against last, and the rest as it was dealt. What they go by is the site a link is
+on and the words of its title, counted and nothing more, so `:why` can say it in a line: "liked 0
+of 4 with “election”, 0 of 4 from example.com". Nothing is hidden by a rating but the link
+it was given to.
+
 A link with a muted word or phrase in its title is left out, and the count of those is shown.
 Only whole words count, in any case: `trump` leaves "A trumpet lesson" alone. A blog looked
 through by its address is shown whole.

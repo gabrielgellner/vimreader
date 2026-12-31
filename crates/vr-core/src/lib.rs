@@ -6,6 +6,7 @@
 //! - [`opml`]: a list of subscriptions from another reader.
 //! - [`subs`]: `feeds.toml`, the subscriptions as a file to edit by hand.
 //! - [`elsewhere`]: the sites the subscribed blogs link to, counted from their posts.
+//! - [`taste`]: what the reader's ratings say about a link not yet read.
 //! - [`doc`]: a post's HTML as headings, paragraphs, quotes, lists, code and images.
 
 pub mod dict;
@@ -15,6 +16,7 @@ pub mod fetch;
 pub mod opml;
 pub mod store;
 pub mod subs;
+pub mod taste;
 
 /// Seconds since 1970, now.
 pub fn now() -> i64 {
