@@ -72,8 +72,14 @@ const HELP: &[(&str, &str)] = &[
         "H M L",
         "to the top, middle, bottom of what the window shows",
     ),
-    ("l Enter", "read the post, or show all of a subscription's"),
-    ("h", "to the post's subscription, or fold it"),
+    (
+        "l Enter",
+        "read the post; on a subscription, open it a level: its latest posts, then all",
+    ),
+    (
+        "h",
+        "to the post's subscription; on a subscription, shut it a level",
+    ),
     ("za zo zc zO", "fold: toggle, open, close, show all posts"),
     ("zM zR", "close every fold, open every fold"),
     (
@@ -263,6 +269,9 @@ pub struct App {
     /// and `relativenumber`.
     number: bool,
     relative: bool,
+    /// Whether `relativenumber` was ever set either way. Until it is, the outline's lines
+    /// are numbered from the cursor and a post's aren't.
+    relative_said: bool,
     /// Whether the post being read was opened from the shelf, to come back to it there.
     from_shelf: bool,
     /// The count typed before a key: `3` in `3j`.
@@ -523,6 +532,7 @@ impl App {
             menu: Menu::default(),
             number: false,
             relative: false,
+            relative_said: false,
             from_shelf: false,
             count: None,
             jump: None,
@@ -563,6 +573,7 @@ impl App {
                 .map(|value| value.as_deref() == Some("on"))
         };
         (app.number, app.relative) = (on("number")?, on("relativenumber")?);
+        app.relative_said = app.store.setting("relativenumber")?.is_some();
         app.learn()?;
         app.reload()?;
         app.restore()?;
@@ -1341,7 +1352,7 @@ impl App {
 
     /// Lays the post being read out for the body of the window, and returns its column.
     fn lay_out_reader(&mut self, body: Rect) -> Option<Rect> {
-        let gutter = self.gutter(self.reader.as_ref()?.line_count());
+        let gutter = self.gutter(self.reader.as_ref()?.line_count(), self.relative);
         let reader = self.reader.as_mut()?;
         let width = body.width.saturating_sub(4 + gutter).min(TEXT_WIDTH);
         reader.height = body.height as usize;
@@ -1849,6 +1860,7 @@ impl App {
                 }
             };
             *value = if toggle { !*value } else { on };
+            self.relative_said |= setting == "relativenumber";
             self.store
                 .set_setting(setting, if *value { "on" } else { "off" })?;
         }
@@ -1857,8 +1869,8 @@ impl App {
 
     /// How many columns the line numbers take beside so many lines, with none when they're
     /// off: three digits at least, as in Vim, so the text doesn't shift as a post grows.
-    fn gutter(&self, lines: usize) -> u16 {
-        match self.number || self.relative {
+    fn gutter(&self, lines: usize, relative: bool) -> u16 {
+        match self.number || relative {
             true => lines.to_string().len().max(3) as u16,
             false => 0,
         }
@@ -1872,15 +1884,29 @@ impl App {
         cursor: usize,
         lines: usize,
         height: usize,
+        relative: bool,
     ) -> Vec<Line<'static>> {
-        let width = self.gutter(lines) as usize;
+        self.numbers_as(self.number, top, cursor, lines, height, relative)
+    }
+
+    /// The numbers, with `number` as it's given and not as it's set.
+    fn numbers_as(
+        &self,
+        number: bool,
+        top: usize,
+        cursor: usize,
+        lines: usize,
+        height: usize,
+        relative: bool,
+    ) -> Vec<Line<'static>> {
+        let width = self.gutter(lines, relative || number) as usize;
         if width == 0 {
             return Vec::new();
         }
         (top..lines.min(top + height))
             .map(|line| {
                 let here = Style::new().fg(theme::LAVENDER);
-                match (line == cursor, self.relative, self.number) {
+                match (line == cursor, relative, number) {
                     (true, true, true) => Line::styled(format!("{:<width$}", line + 1), here),
                     (true, true, false) => Line::styled(format!("{:>width$}", 0), here),
                     (true, false, _) => Line::styled(format!("{:>width$}", line + 1), here),
@@ -2726,10 +2752,11 @@ impl App {
                         self.open_post(id)?;
                         self.from_shelf = from_shelf;
                     }
-                    Some(&Row::Feed(feed)) => {
-                        let all = self.fold(feed) == Fold::All;
-                        self.set_fold(if all { Fold::Recent } else { Fold::All });
-                    }
+                    // A level further open: its latest posts, then all of them.
+                    Some(&Row::Feed(feed)) => match self.fold(feed) {
+                        Fold::Closed => self.set_fold(Fold::Recent),
+                        Fold::Recent | Fold::All => self.set_fold(Fold::All),
+                    },
                     None => {}
                 }
             }
@@ -2738,7 +2765,15 @@ impl App {
                     let id = self.feeds[feed].feed.id;
                     self.rebuild(Some(Under::Feed(id)));
                 }
-                Some(Row::Feed(_)) => self.set_fold(Fold::Closed),
+                // A level further shut: from all its posts to its latest, then to its name
+                // alone. A blog with no more posts than its latest has one level to shut.
+                Some(&Row::Feed(feed)) => {
+                    let more = self.feeds[feed].posts.len() > RECENT;
+                    match self.fold(feed) {
+                        Fold::All if more => self.set_fold(Fold::Recent),
+                        _ => self.set_fold(Fold::Closed),
+                    }
+                }
                 None => {}
             },
             (None, KeyCode::Char('o')) => {
@@ -3207,7 +3242,17 @@ impl App {
         let lowest = (self.cursor + off + 1).min(self.rows.len());
         self.top = self.top.max(lowest.saturating_sub(self.height));
 
-        let numbers = self.numbers(self.top, self.cursor, self.rows.len(), self.height);
+        // Numbered from the cursor unless that was turned off: the outline is moved about
+        // in by counts.
+        let relative = self.relative || !self.relative_said;
+        let numbers = self.numbers_as(
+            self.number || !self.relative_said,
+            self.top,
+            self.cursor,
+            self.rows.len(),
+            self.height,
+            relative,
+        );
         let gutter = numbers.first().map_or(0, |line| line.width() + 1) as u16;
         let beside = Rect {
             x: area.x + 1,
@@ -3311,6 +3356,7 @@ impl App {
             reader.cursor.0,
             reader.line_count(),
             reader.height,
+            self.relative,
         );
         let gutter = numbers.first().map_or(0, Line::width) as u16;
         let beside = Rect {
@@ -4186,12 +4232,13 @@ mod tests {
         assert_eq!(
             &screen[..6],
             [
-                " ▾ Quiet                             1d",
-                "     Quiet thoughts           2 min  1d",
-                " ▾ Busy                              3d",
-                "     Busy 1                          3d",
-                "     Busy 2                          4d",
-                "     Busy 3                          5d",
+                // Numbered from the cursor, whose own line has its place in the outline.
+                " 1   ▾ Quiet                         1d",
+                "   1     Quiet thoughts       2 min  1d",
+                "   2 ▾ Busy                          3d",
+                "   3     Busy 1                      3d",
+                "   4     Busy 2                      4d",
+                "   5     Busy 3                      5d",
             ]
         );
         assert_eq!(screen[6], "");
@@ -4206,6 +4253,20 @@ mod tests {
             2 + 1 + 5,
             "l on a subscription shows all its posts"
         );
+        // h shuts it a level at a time: to its latest posts, then to its name alone. l opens
+        // it the same way.
+        keys(&mut app, "h");
+        assert_eq!(app.rows.len(), 2 + 1 + 3);
+        keys(&mut app, "h");
+        assert_eq!(app.rows.len(), 2 + 1);
+        keys(&mut app, "hl");
+        assert_eq!(app.rows.len(), 2 + 1 + 3);
+        keys(&mut app, "l");
+        assert_eq!(app.rows.len(), 2 + 1 + 5);
+        // A blog with one post has one level to shut.
+        keys(&mut app, "ggh");
+        assert_eq!(app.rows.len(), 2 + 5);
+        keys(&mut app, "lJ");
         keys(&mut app, "jjzc");
         assert_eq!(app.rows, [Row::Feed(0), Row::Post(0, 0), Row::Feed(1)]);
         assert_eq!(
@@ -5003,6 +5064,7 @@ mod tests {
         let mut app = App::new(store, Jobs::new())
             .unwrap()
             .with_feeds_file(file.clone());
+        keys(&mut app, ":set nornu\n");
         let blogs = |app: &mut App| -> Vec<String> {
             let shown = screen(app);
             let marked = shown
@@ -5062,6 +5124,7 @@ mod tests {
     #[test]
     fn a_post_is_put_on_the_shelf_and_leaves_it_when_read() {
         let mut app = app();
+        keys(&mut app, ":set nornu\n");
         // S on a post of the second blog: the shelf is the first line, with the post, and
         // the post is dimmed under its blog. Nothing says how many there are.
         keys(&mut app, "JjS");
