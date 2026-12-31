@@ -182,6 +182,11 @@ subscribes; `d` passes the site over for good. Subscriptions aren't listed, nor 
 shops, code hosts and social networks. Each time it's opened, up to forty sites not yet looked
 at are looked at for a feed behind the list, and one with none is dropped.
 
+A blog's blogroll is the same recommendation made on purpose, and what it lists is in `Space e`
+too, with what the blog says of each under it. Each subscription's front page is looked at for
+one, once a month: a file it names with `rel="blogroll"`, or a page it links to as its blogroll,
+read as OPML, as JSON, or as a page of links to other sites.
+
 `:search <words>` lists every post that has the words, in its title or its text, the best match
 first, with the line that matched. `/` in the outline narrows it by the titles of blogs and posts.
 
