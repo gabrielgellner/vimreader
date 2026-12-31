@@ -100,6 +100,8 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   carries summaries is noticed, and the articles of its newest posts are fetched with the feed,
   as are posts that break off at "Read more". `full_text` in `feeds.toml` overrides the guess.
   A page that has its article in several blocks, with advertisements between, is put together.
+  `:refetch` reads a post's page again, and on a subscription forgets what was taken from every
+  post's page, so each is read afresh: the newest now and the rest when opened.
 - Beside a post's age in the outline is how long it takes to read, at 230 words a minute. A post
   that's cut off in the feed and on its own page, because the rest is for those who pay or the
   page gave no article, says `cut off` there instead.
