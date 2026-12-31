@@ -55,6 +55,8 @@ it, and on WordPress whatever the site files as video or podcast, or a stub of u
 
 ## Reading
 
+`q` comes back from a post or a list. In the outline it does nothing: `:q` quits, and `C-c`.
+
 A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`, `C-d C-u`, and
 `H M L` for the top, middle and bottom of the window, here and in the outline and every list.
 
