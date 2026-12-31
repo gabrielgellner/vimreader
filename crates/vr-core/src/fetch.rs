@@ -7,6 +7,7 @@ use scraper::{Html, Selector};
 use ureq::ResponseExt;
 use url::Url;
 
+use crate::elsewhere::{self, Listed};
 use crate::{dict, doc};
 
 /// The article taken out of a page.
@@ -197,6 +198,40 @@ impl Client {
             .get(url, "text/html, */*;q=0.5", None, None)?
             .ok_or(FetchError::NoArticle(url.to_string()))?;
         extract_article(&String::from_utf8_lossy(&page.bytes), &page.url)
+    }
+
+    /// What a blog's blogroll lists, if it has one: found from its front page, and read from
+    /// the page or file that's named there. A page that fills its list in from a file has
+    /// the file read too.
+    pub fn blogroll(&self, site: &str) -> Result<Vec<Listed>, FetchError> {
+        const MOST: usize = 3;
+        let front = self
+            .get(site, "text/html, */*;q=0.5", None, None)?
+            .ok_or_else(|| FetchError::Http("nothing came back".into()))?;
+        let base = Url::parse(&front.url).map_err(|_| FetchError::BadUrl(front.url.clone()))?;
+        let mut places = elsewhere::roll_links(&String::from_utf8_lossy(&front.bytes), &base);
+        places.truncate(MOST);
+        let mut listed: Vec<Listed> = Vec::new();
+        let mut read = 0;
+        while read < places.len() && read < MOST * 2 {
+            let place = places[read].clone();
+            read += 1;
+            let Ok(text) = self.text(place.as_str()) else {
+                continue;
+            };
+            let (found, files) = elsewhere::roll_from(&text, &place);
+            listed.extend(found);
+            for file in files {
+                if !places.contains(&file) {
+                    places.push(file);
+                }
+            }
+        }
+        // Each blog once, by the first that listed it with the most said.
+        let mut seen = std::collections::HashSet::new();
+        listed.sort_by_key(|one| (one.feed.is_none(), one.note.is_none()));
+        listed.retain(|one| elsewhere::site_of(&one.url).is_some_and(|site| seen.insert(site)));
+        Ok(listed)
     }
 
     /// Fetches a picture, as the bytes of its file.

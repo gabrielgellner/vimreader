@@ -1146,6 +1146,27 @@ impl App {
                     }
                     Err(error) => self.status = format!("{input}: {error}"),
                 },
+                Done::Roll { feed_id, listed } => {
+                    let found = !listed.is_empty();
+                    self.store.set_roll(feed_id, &listed, self.now)?;
+                    // The list is made again with what the blogroll adds, and the cursor
+                    // kept on the site it was on.
+                    if found && self.elsewhere.is_some() {
+                        let feeds: Vec<Feed> = self.feeds.iter().map(|f| f.feed.clone()).collect();
+                        let feeds: Vec<Feed> =
+                            feeds.into_iter().filter(|feed| feed.id != SHELF).collect();
+                        let checked = self.store.checked(self.now)?;
+                        let sites = self.elsewhere_sites(&feeds, &checked)?;
+                        if let Some(list) = &mut self.elsewhere {
+                            let on = list.sites.get(list.cursor).map(|site| site.host.clone());
+                            let at = sites
+                                .iter()
+                                .position(|site| Some(&site.host) == on.as_ref());
+                            list.sites = sites;
+                            list.move_to(at.unwrap_or(0));
+                        }
+                    }
+                }
                 Done::Checked { site, feed } => {
                     self.store.set_checked(&site, feed.as_deref(), self.now)?;
                     if let Some(list) = &mut self.elsewhere {
@@ -2421,13 +2442,22 @@ impl App {
         let feeds: Vec<Feed> = self.feeds.iter().map(|feed| feed.feed.clone()).collect();
         let feeds: Vec<Feed> = feeds.into_iter().filter(|feed| feed.id != SHELF).collect();
         let checked = self.store.checked(self.now)?;
-        let (posts, passed) = (self.store.linking()?, self.store.passed()?);
-        let sites = elsewhere::sites(&feeds, &posts, &passed, &checked);
+        let sites = self.elsewhere_sites(&feeds, &checked)?;
+        // The blogs not looked at lately for a blogroll are, behind the list.
+        let rolled = self.store.rolled(self.now)?;
+        let unrolled: Vec<(i64, String)> = feeds
+            .iter()
+            .filter(|feed| !rolled.contains(&feed.id))
+            .filter_map(|feed| Some((feed.id, feed.site_url.clone()?)))
+            .collect();
+        if !unrolled.is_empty() {
+            self.jobs.rolls(unrolled);
+        }
         // The first of those not yet looked at for a feed are, behind the list: one with
-        // none is nobody's blog, and goes.
+        // none is nobody's blog, and goes. A blogroll that gave the feed has said.
         let unknown = sites
             .iter()
-            .filter(|site| !checked.contains_key(&site.host));
+            .filter(|site| site.feed.is_none() && !checked.contains_key(&site.host));
         let unknown: Vec<String> = unknown.take(CHECK_MOST).map(|s| s.host.clone()).collect();
         self.status = match (sites.len(), unknown.len()) {
             (0, _) => "no post links anywhere new yet".to_string(),
@@ -2448,6 +2478,17 @@ impl App {
         Ok(())
     }
 
+    /// The sites to list: what the posts link to and what the blogrolls list.
+    fn elsewhere_sites(
+        &self,
+        feeds: &[Feed],
+        checked: &HashMap<String, Option<String>>,
+    ) -> Result<Vec<Site>> {
+        let (posts, passed) = (self.store.linking()?, self.store.passed()?);
+        let rolls = self.store.rolls()?;
+        Ok(elsewhere::sites(feeds, &posts, &rolls, &passed, checked))
+    }
+
     /// Keys in the list of sites linked to.
     #[allow(
         clippy::match_same_arms,
@@ -2466,7 +2507,10 @@ impl App {
         let site = list.sites.get(list.cursor);
         let host = site.map(|site| site.host.clone());
         // What the newest post that links there links to.
-        let cited = site.and_then(|site| site.cites.first().map(|cite| cite.url.clone()));
+        let cited = site.and_then(|site| {
+            let cited = site.cites.first().map(|cite| cite.url.clone());
+            cited.or_else(|| Some(site.listed.first()?.listed.url.clone()))
+        });
         match (prefix, code) {
             (Some('g'), KeyCode::Char('g')) => list.move_to(0),
             (Some('g'), KeyCode::Char('x')) => self.browse(cited),
@@ -3506,13 +3550,13 @@ impl Elsewhere {
             };
             let newest = site.cites.first();
             let when = newest.map_or(String::new(), |cite| age(now, cite.published));
+            let posts = match site.cites.len() {
+                0 => "blogroll".to_string(),
+                posts => plural(posts, "post"),
+            };
             let weight = match site.blogs {
-                1 => plural(site.cites.len(), "post"),
-                blogs => format!(
-                    "{}, {}",
-                    plural(blogs, "blog"),
-                    plural(site.cites.len(), "post")
-                ),
+                1 => posts,
+                blogs => format!("{}, {posts}", plural(blogs, "blog")),
             };
             let right = format!("  {weight} {when:>3}");
             let room = width.saturating_sub(right.width());
@@ -3535,6 +3579,15 @@ impl Elsewhere {
                     count => format!(", and {} more", count - 1),
                 };
                 format!("  from {} — {}{more}", cite.post, cite.blog)
+            });
+            // A blogroll's word for it is the better reason: it was given on purpose.
+            let from = site.listed.first().map_or(from, |listing| {
+                let said = match (&listing.listed.note, listing.listed.title.as_str()) {
+                    (Some(note), _) => format!(": {note}"),
+                    (None, "") => String::new(),
+                    (None, title) => format!(": {title}"),
+                };
+                format!("  on {}'s blogroll{said}", listing.blog)
             });
             let from = match from.width() > width {
                 true => fit(&from, width),
@@ -5353,6 +5406,27 @@ mod tests {
         );
         list.checked("near.example", None);
         assert!(list.sites.is_empty());
+        // A blog's blogroll comes while the list is open, and what it lists is in it.
+        let listed = vr_core::elsewhere::Listed {
+            url: "https://rolled.example/".into(),
+            feed: Some("https://rolled.example/feed".into()),
+            title: "Rolled".into(),
+            note: Some("Worth reading.".into()),
+        };
+        let done = Done::Roll {
+            feed_id: 1,
+            listed: vec![listed],
+        };
+        app.jobs.done_sender().send(done).unwrap();
+        while app.elsewhere.as_ref().unwrap().sites.is_empty() {
+            app.tick().unwrap();
+        }
+        let shown = screen(&mut app);
+        assert!(shown[0].starts_with("1    rolled.example"), "{shown:?}");
+        assert!(shown[0].contains("blogroll"), "{shown:?}");
+        assert!(shown[1].contains("on alpha's blogroll: Worth"), "{shown:?}");
+        // It isn't looked for again for a while.
+        assert!(app.store.rolled(NOW + DAY).unwrap().contains(&1));
     }
 
     #[test]

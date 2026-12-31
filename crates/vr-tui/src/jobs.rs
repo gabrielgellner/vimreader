@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use vr_core::dict::Part;
+use vr_core::elsewhere::Listed;
 use vr_core::fetch::{Article, Client, Fetched, NewPost, Outcome};
 use vr_core::store::Feed;
 
@@ -38,6 +39,8 @@ pub enum Done {
     Blogs(Result<String, String>),
     /// A site was looked at for a feed: its host, and the feed's address if it has one.
     Checked { site: String, feed: Option<String> },
+    /// A blog was looked at for a blogroll: what it lists, which is nothing when it has none.
+    Roll { feed_id: i64, listed: Vec<Listed> },
     /// A post's own page was fetched for its article, as HTML.
     Article {
         post_id: i64,
@@ -304,6 +307,24 @@ impl Jobs {
                     let found = client.find(&format!("https://{site}/"));
                     let feed = found.ok().map(|(feed, _)| feed);
                     if sender.send(Done::Checked { site, feed }).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Looks at each of these blogs' sites for a blogroll, a few at a time. One
+    /// [`Done::Roll`] comes back for each.
+    pub fn rolls(&self, blogs: Vec<(i64, String)>) {
+        let blogs = Arc::new(Mutex::new(VecDeque::from(blogs)));
+        for _ in 0..CHECKING {
+            let (client, sender, blogs) = (self.client.clone(), self.sender.clone(), blogs.clone());
+            thread::spawn(move || {
+                let next = || blogs.lock().ok().and_then(|mut blogs| blogs.pop_front());
+                while let Some((feed_id, site)) = next() {
+                    let listed = client.blogroll(&site).unwrap_or_default();
+                    if sender.send(Done::Roll { feed_id, listed }).is_err() {
                         break;
                     }
                 }

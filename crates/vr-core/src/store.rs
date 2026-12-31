@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::elsewhere::Listed;
 use crate::fetch::Fetched;
 use crate::taste::Rated;
 
@@ -182,6 +183,18 @@ CREATE TABLE IF NOT EXISTS checked (
     site TEXT PRIMARY KEY,
     feed TEXT NOT NULL,
     at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rolls (
+    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    url     TEXT NOT NULL,
+    feed    TEXT,
+    title   TEXT NOT NULL,
+    note    TEXT,
+    PRIMARY KEY (feed_id, url)
+);
+CREATE TABLE IF NOT EXISTS rolled (
+    feed_id INTEGER PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE,
+    at      INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS passed (
     site TEXT PRIMARY KEY
@@ -752,6 +765,57 @@ impl Store {
         Ok(sites)
     }
 
+    /// Keeps what a blog's blogroll lists, in place of what it listed before, and notes that
+    /// it was looked for: one with no blogroll lists nothing.
+    pub fn set_roll(&mut self, feed_id: i64, listed: &[Listed], now: i64) -> Result<()> {
+        let transaction = self.conn.transaction()?;
+        transaction.execute("DELETE FROM rolls WHERE feed_id = ?1", [feed_id])?;
+        for one in listed {
+            transaction.execute(
+                "INSERT OR IGNORE INTO rolls (feed_id, url, feed, title, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![feed_id, one.url, one.feed, one.title, one.note],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO rolled (feed_id, at) VALUES (?1, ?2)
+             ON CONFLICT (feed_id) DO UPDATE SET at = excluded.at",
+            params![feed_id, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// What every blog's blogroll lists, each with the blog whose it is.
+    pub fn rolls(&self) -> Result<Vec<(i64, Listed)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT feed_id, url, feed, title, note FROM rolls ORDER BY rowid")?;
+        let rolls = statement
+            .query_map([], |row| {
+                let listed = Listed {
+                    url: row.get(1)?,
+                    feed: row.get(2)?,
+                    title: row.get(3)?,
+                    note: row.get(4)?,
+                };
+                Ok((row.get(0)?, listed))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rolls)
+    }
+
+    /// The blogs whose blogrolls were looked for lately, and needn't be again yet.
+    pub fn rolled(&self, now: i64) -> Result<std::collections::HashSet<i64>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT feed_id FROM rolled WHERE at > ?1")?;
+        let feeds = statement
+            .query_map([now - CHECK_KEPT], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(feeds)
+    }
+
     /// Passes a site over: it's not suggested again.
     pub fn set_passed(&self, site: &str) -> Result<()> {
         self.conn
@@ -862,6 +926,29 @@ mod tests {
             published,
             html: "<p>text</p>".into(),
         }
+    }
+
+    #[test]
+    fn a_blogroll_is_kept_until_looked_for_again() {
+        let mut store = Store::in_memory().unwrap();
+        let (feed, _) = store
+            .add_feed("https://a.example/f", "A blog", None, None)
+            .unwrap();
+        let listed = |url: &str| Listed {
+            url: url.into(),
+            title: "B".into(),
+            ..Default::default()
+        };
+        assert!(store.rolled(100).unwrap().is_empty());
+        let both = [listed("https://b.example/"), listed("https://c.example/")];
+        store.set_roll(feed, &both, 100).unwrap();
+        assert_eq!(store.rolls().unwrap().len(), 2);
+        assert!(store.rolled(200).unwrap().contains(&feed));
+        assert!(store.rolled(100 + CHECK_KEPT + 1).unwrap().is_empty());
+        store.set_roll(feed, &both[..1], 300).unwrap();
+        assert_eq!(store.rolls().unwrap(), [(feed, both[0].clone())]);
+        store.remove_feed(feed).unwrap();
+        assert!(store.rolls().unwrap().is_empty());
     }
 
     #[test]
