@@ -318,14 +318,58 @@ pub fn extract_article(html: &str, url: &str) -> Result<Article, FetchError> {
         keep_classes: true,
         ..Default::default()
     };
-    let article = dom_smoothie::Readability::new(html, Some(url), Some(config))
+    let article = dom_smoothie::Readability::new(html, Some(url), Some(config.clone()))
         .map_err(none)?
         .parse()
         .map_err(none)?;
+    let mut content = article.content.to_string();
+    // A page that breaks its article up, with an advertisement between the parts, has only
+    // one part taken for it. The parts are put together and the article taken again.
+    if let Some(parts) = parts_of(html, &content) {
+        let page = format!("<html><body><article>{parts}</article></body></html>");
+        let again = dom_smoothie::Readability::new(page, Some(url), Some(config))
+            .and_then(|mut readability| readability.parse());
+        if let Ok(again) = again
+            && words_in(&again.content) > words_in(&content)
+        {
+            content = again.content.to_string();
+        }
+    }
     Ok(Article {
         title: article.title,
-        html: article.content.to_string(),
+        html: content,
     })
+}
+
+fn words_in(html: &str) -> usize {
+    doc::plain_text(html).split_whitespace().count()
+}
+
+/// The parts of an article that a page has in several blocks of one kind, of which `content`
+/// is only one: every block with that one's classes, in the page's order, when there's more
+/// than one and each has paragraphs in it.
+fn parts_of(page: &str, content: &str) -> Option<String> {
+    let paragraph = Selector::parse("p").expect("a fixed selector");
+    let classed = Selector::parse("[class]").expect("a fixed selector");
+    // The block that was taken: the first with classes of its own inside the wrapper.
+    let taken = Html::parse_fragment(content);
+    let classes = taken
+        .select(&classed)
+        .filter_map(|element| element.value().attr("class"))
+        .find(|classes| *classes != "page")?
+        .to_string();
+    let page = Html::parse_document(page);
+    let mut parts: Vec<scraper::ElementRef> = Vec::new();
+    for element in page.select(&classed) {
+        let same = element.value().attr("class") == Some(classes.as_str());
+        let inside = parts
+            .iter()
+            .any(|part| element.ancestors().any(|above| above.id() == part.id()));
+        if same && !inside && element.select(&paragraph).next().is_some() {
+            parts.push(element);
+        }
+    }
+    (parts.len() > 1).then(|| parts.iter().map(|part| part.html()).collect())
 }
 
 /// An address as typed, with `https://` put in front when it has no scheme.
@@ -662,6 +706,31 @@ mod tests {
             "<iframe src=\"x\"></iframe><p>{words}</p>"
         )));
         assert!(!is_video("<p>Short, with nothing to watch.</p>"));
+    }
+
+    #[test]
+    fn an_article_in_several_parts_is_put_together() {
+        let part = |text: &str| {
+            let paragraphs: String = (0..6)
+                .map(|n| {
+                    format!("<p>{text} sentence {n}, which goes on for a while, as they do.</p>")
+                })
+                .collect();
+            format!("<div class=\"post-content double\">{paragraphs}</div>")
+        };
+        let page = format!(
+            "<html><head><title>A post</title></head><body><nav><a href=\"/\">Home</a></nav>
+             <main>{}<div class=\"ad\"><p>Buy things.</p></div>{}</main></body></html>",
+            part("First"),
+            part("Second, a longer part with more words in each of its")
+        );
+        let article = extract_article(&page, "https://a.example/post").unwrap();
+        let text = doc::plain_text(&article.html);
+        assert!(text.contains("First sentence 0"), "{text}");
+        assert!(text.contains("Second, a longer part"), "{text}");
+        // One block is left as it was taken.
+        let one = "<div class=\"post\"><p>Only this.</p></div>";
+        assert_eq!(parts_of(one, one), None);
     }
 
     #[test]

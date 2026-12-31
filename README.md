@@ -90,6 +90,10 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
 - `f` switches between the feed's text and the full text from the post's page. A feed that only
   carries summaries is noticed, and the articles of its newest posts are fetched with the feed,
   as are posts that break off at "Read more". `full_text` in `feeds.toml` overrides the guess.
+  A page that has its article in several blocks, with advertisements between, is put together.
+- Beside a post's age in the outline is how long it takes to read, at 230 words a minute. A post
+  that's cut off in the feed and on its own page, because the rest is for those who pay or the
+  page gave no article, says `cut off` there instead.
 
 `Space b` opens a list of what there is to look through, narrowed by typing as a fuzzy picker
 is: `Enter` takes the line the cursor is on, `C-n` and `C-p` or the arrows move, and `Esc` leaves.

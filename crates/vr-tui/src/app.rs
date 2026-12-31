@@ -39,6 +39,8 @@ type Result<T> = std::result::Result<T, StoreError>;
 const RECENT: usize = 3;
 /// A day, in seconds.
 const DAY: i64 = 86_400;
+/// How fast a post is taken to be read, for the minutes beside it.
+const WORDS_A_MINUTE: usize = 230;
 /// How long a trial runs: three weeks.
 const TRIAL: i64 = 21 * DAY;
 /// A list of personal blogs to choose from: those that have done well on Hacker News.
@@ -3230,7 +3232,16 @@ impl App {
             Row::Post(feed, post) => {
                 let head = &self.feeds[feed].posts[post];
                 let when = age(self.now, head.published);
-                let room = width.saturating_sub(4 + when.width() + 1);
+                // How long it takes to read, or that the rest of it isn't to be had here.
+                let (long, long_style) = match (head.stub, head.words) {
+                    (true, _) => ("cut off ".to_string(), Style::new().fg(theme::YELLOW)),
+                    (false, Some(words)) => (
+                        format!("{} min ", words.div_ceil(WORDS_A_MINUTE)),
+                        theme::faint(),
+                    ),
+                    (false, None) => (String::new(), theme::faint()),
+                };
+                let room = width.saturating_sub(4 + 2 + long.width() + when.width() + 1);
                 // Read or not, a post looks the same: a list with some of its lines brighter
                 // than the rest is an inbox, with what's left in it to be dealt with.
                 let said = head.url.as_ref().and_then(|url| self.rated.get(url));
@@ -3238,6 +3249,7 @@ impl App {
                     Span::raw("  "),
                     rating(said.copied()),
                     Span::raw(fit(&head.title, room)),
+                    Span::styled(format!("  {long}"), long_style),
                     Span::styled(format!(" {when}"), theme::faint()),
                 ])
             }
@@ -4122,7 +4134,7 @@ mod tests {
             &screen[..6],
             [
                 " ▾ Quiet                             1d",
-                "     Quiet thoughts                  1d",
+                "     Quiet thoughts           2 min  1d",
                 " ▾ Busy                              3d",
                 "     Busy 1                          3d",
                 "     Busy 2                          4d",

@@ -320,7 +320,11 @@ fn looks_like_a_mark(link: NodeRef<Node>) -> bool {
 /// site puts where the rest is a click away.
 pub fn breaks_off(html: &str) -> bool {
     let text = plain_text(html).to_lowercase();
-    let end = text.trim_end_matches(|c: char| c.is_whitespace() || "→»>.:".contains(c));
+    let marks = |c: char| c.is_whitespace() || "→»>.:".contains(c);
+    // A link to the comments can come after the link to the rest.
+    let end = text.trim_end_matches(marks);
+    let end = end.strip_suffix("comments").unwrap_or(end);
+    let end = end.trim_end_matches(marks);
     let dots = text.trim_end().ends_with(['…', ']']) && {
         let end = text.trim_end().trim_end_matches(']').trim_end();
         end.ends_with('…') || end.ends_with("...")
@@ -330,10 +334,38 @@ pub fn breaks_off(html: &str) -> bool {
         "continue reading",
         "keep reading",
         "read the rest",
+        "read full article",
+        "read the full article",
+        "read full story",
+        "read the full story",
         "read the full post",
         "read the whole thing",
     ];
     dots || text.trim_end().ends_with("...") || words.iter().any(|words| end.ends_with(words))
+}
+
+/// Whether a text says the rest of it is for those who pay: the words a site puts where a
+/// post stops for everyone else.
+pub fn is_paywalled(html: &str) -> bool {
+    let text = plain_text(html).to_lowercase().replace('’', "'");
+    let words = [
+        "this post is for paid subscribers",
+        "this post is for paying subscribers",
+        "this post is for subscribers only",
+        "this article is for paid subscribers",
+        "subscribe to continue reading",
+        "subscribe to keep reading",
+        "subscribe to read the rest",
+        "upgrade to paid to read",
+        "become a paid subscriber to",
+        "already a paid subscriber",
+        "member-only story",
+        "this content is for members only",
+        "become a member to read",
+        "sign in to continue reading",
+        "log in to continue reading",
+    ];
+    words.iter().any(|words| text.contains(words))
 }
 
 impl Doc {
@@ -969,6 +1001,7 @@ mod tests {
             "<p>It began...</p>",
             "<p>It began… <a href='/x'>Read more »</a></p>",
             "<p>It began</p><p><a href='/x'>Continue reading →</a></p>",
+            "<p>It began</p><p><a href='/x'>Read full article</a></p><p><a href='/c'>Comments</a></p>",
         ] {
             assert!(breaks_off(cut), "{cut}");
         }

@@ -47,6 +47,12 @@ pub struct PostHead {
     pub url: Option<String>,
     pub published: i64,
     pub read: bool,
+    /// How many words its text has, when the text that's here is all of it or near enough
+    /// to say.
+    pub words: Option<usize>,
+    /// Whether it's cut off in the feed and on its own page too, so the rest can't be read
+    /// here: a post for those who pay, or a page that gave no article.
+    pub stub: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +230,8 @@ impl Store {
             ("feeds", "level"),
             ("feeds", "trial"),
             ("posts", "shelved"),
+            ("posts", "words"),
+            ("posts", "stub"),
         ] {
             let there = conn
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -299,8 +307,9 @@ impl Store {
 
     /// Every post's head, newest first.
     pub fn post_heads(&self) -> Result<Vec<PostHead>> {
+        self.measure()?;
         let mut statement = self.conn.prepare(
-            "SELECT id, feed_id, title, url, published, read_at IS NOT NULL
+            "SELECT id, feed_id, title, url, published, read_at IS NOT NULL, words, stub
              FROM posts ORDER BY published DESC, id DESC",
         )?;
         let heads = statement
@@ -314,7 +323,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, feed_id, title, url, published, read_at IS NOT NULL,
-                        author, html, position, full_html
+                        author, html, position, full_html, words, stub
                  FROM posts WHERE id = ?1",
                 [id],
                 |row| {
@@ -346,7 +355,8 @@ impl Store {
             )?;
             let mut update = transaction.prepare(
                 "UPDATE posts SET url = ?3, title = ?4, author = ?5, html = ?6,
-                        indexed = CASE WHEN title = ?4 AND html = ?6 THEN indexed END
+                        indexed = CASE WHEN title = ?4 AND html = ?6 THEN indexed END,
+                        words = CASE WHEN html = ?6 THEN words END
                  WHERE feed_id = ?1 AND guid = ?2",
             )?;
             for post in &fetched.posts {
@@ -418,7 +428,7 @@ impl Store {
     /// Keeps the article fetched from a post's own page.
     pub fn set_full(&self, post_id: i64, html: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE posts SET full_html = ?2, indexed = NULL WHERE id = ?1",
+            "UPDATE posts SET full_html = ?2, indexed = NULL, words = NULL WHERE id = ?1",
             params![post_id, html],
         )?;
         Ok(())
@@ -428,7 +438,7 @@ impl Store {
     /// ahead again.
     pub fn set_full_tried(&self, post_id: i64, now: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE posts SET full_tried = ?2 WHERE id = ?1",
+            "UPDATE posts SET full_tried = ?2, words = NULL WHERE id = ?1",
             params![post_id, now.to_string()],
         )?;
         Ok(())
@@ -439,7 +449,7 @@ impl Store {
     /// by hand stays off.
     pub fn shelf(&self) -> Result<Vec<PostHead>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, feed_id, title, url, published, read_at IS NOT NULL
+            "SELECT id, feed_id, title, url, published, read_at IS NOT NULL, words, stub
              FROM posts
              WHERE (shelved IS NULL AND position >= ?1)
                 OR (shelved IS NOT NULL AND shelved != 'off')
@@ -552,6 +562,58 @@ impl Store {
         Ok(wanted)
     }
 
+    /// Counts the words of every post fetched or changed since it was last done, and says
+    /// which are stubs. The first time, that's all of them.
+    fn measure(&self) -> Result<()> {
+        let mut pending = self.conn.prepare(
+            "SELECT id, feed_id, html, full_html, full_tried IS NOT NULL FROM posts
+             WHERE words IS NULL",
+        )?;
+        let rows = pending.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })?;
+        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut summaries: std::collections::HashMap<i64, bool> = Default::default();
+        for (id, feed_id, html, full, tried) in rows {
+            let summary = match summaries.get(&feed_id) {
+                Some(&summary) => summary,
+                None => {
+                    let summary = self.reads_pages(feed_id)?;
+                    summaries.insert(feed_id, summary);
+                    summary
+                }
+            };
+            let cut = crate::doc::breaks_off(&html);
+            let stub = match &full {
+                // Its page was read, and stops where the feed did or says who the rest is for.
+                Some(full) => {
+                    crate::doc::is_paywalled(full) || (cut && crate::doc::breaks_off(full))
+                }
+                // Its page gave no article, and the feed hasn't the whole of it.
+                None => crate::doc::is_paywalled(&html) || (tried && (cut || summary)),
+            };
+            // What's still to be read from its page isn't counted: the feed's part of it
+            // would say a minute for an hour's reading.
+            let whole = full.is_some() || !(cut || summary);
+            let text = crate::doc::plain_text(full.as_deref().unwrap_or(&html));
+            let words = match whole && !stub {
+                true => text.split_whitespace().count(),
+                false => 0,
+            };
+            self.conn.execute(
+                "UPDATE posts SET words = ?2, stub = ?3 WHERE id = ?1",
+                params![id, words.to_string(), if stub { "1" } else { "0" }],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The length of the longest text any of a feed's posts came with. A feed whose longest is
     /// short carries summaries, not articles.
     pub fn longest_text(&self, feed_id: i64) -> Result<usize> {
@@ -604,7 +666,8 @@ impl Store {
         }
         let mut statement = self.conn.prepare(
             "SELECT p.id, p.feed_id, p.title, p.url, p.published, p.read_at IS NOT NULL,
-                    f.title, snippet(posts_fts, 1, char(1), char(2), '…', 24)
+                    f.title, snippet(posts_fts, 1, char(1), char(2), '…', 24),
+                    p.words, p.stub
              FROM posts_fts
              JOIN posts p ON p.id = posts_fts.rowid
              JOIN feeds f ON f.id = p.feed_id
@@ -777,6 +840,11 @@ fn head_from_row(row: &rusqlite::Row) -> rusqlite::Result<PostHead> {
         url: row.get(3)?,
         published: row.get(4)?,
         read: row.get(5)?,
+        words: row
+            .get::<_, Option<String>>("words")?
+            .and_then(|words| words.parse().ok())
+            .filter(|&words| words > 0),
+        stub: row.get::<_, Option<String>>("stub")?.as_deref() == Some("1"),
     })
 }
 
@@ -812,6 +880,53 @@ mod tests {
         assert_eq!(store.rated().unwrap(), [one.clone()]);
         store.set_rated(&one, None, 30).unwrap();
         assert!(store.rated().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_post_s_words_are_counted_and_a_stub_is_known() {
+        let mut store = Store::in_memory().unwrap();
+        let with = |guid: &str, html: &str| NewPost {
+            html: html.into(),
+            ..post(guid, guid, Some(1))
+        };
+        let (feed, _) = store
+            .add_feed("https://a.example/f", "A blog", None, None)
+            .unwrap();
+        let long = format!("<p>{}</p>", "word ".repeat(500));
+        let fetched = Fetched {
+            posts: vec![
+                with("whole", &long),
+                with(
+                    "cut",
+                    &format!("{long}<p>It begins… <a>Continue reading</a></p>"),
+                ),
+            ],
+            ..Default::default()
+        };
+        store.save_fetch(feed, &fetched, 10).unwrap();
+        let head = |store: &Store, title: &str| {
+            let heads = store.post_heads().unwrap();
+            heads.into_iter().find(|head| head.title == title).unwrap()
+        };
+        assert_eq!(head(&store, "whole").words, Some(500));
+        // The rest is on its page, not yet read: how long it is isn't known.
+        let cut = head(&store, "cut");
+        assert_eq!((cut.words, cut.stub), (None, false));
+        // Its page gave nothing.
+        store.set_full_tried(cut.id, 20).unwrap();
+        assert!(head(&store, "cut").stub);
+        // Its page gave the whole of it.
+        store.set_full(cut.id, &format!("{long}{long}")).unwrap();
+        let whole = head(&store, "cut");
+        assert_eq!((whole.words, whole.stub), (Some(1000), false));
+        // Its page stops where the rest is for those who pay.
+        let paid = format!("{long}<p>This post is for paid subscribers</p>");
+        store.set_full(cut.id, &paid).unwrap();
+        let paid = head(&store, "cut");
+        assert_eq!((paid.words, paid.stub), (None, true));
+        // The feed bringing the same text again changes nothing.
+        store.save_fetch(feed, &fetched, 30).unwrap();
+        assert!(head(&store, "cut").stub);
     }
 
     #[test]
