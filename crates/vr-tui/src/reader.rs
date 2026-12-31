@@ -11,7 +11,7 @@ use vr_core::store::{Post, PostHead};
 
 use crate::graphics::{self, Picture};
 use crate::jump::{self, Match};
-use crate::layout::{Mark, Pictures, Placed, Target, lay_out_with, wrap};
+use crate::layout::{Mark, Pictures, Placed, Target, lay_out_wide, wrap};
 use crate::theme;
 
 /// The lines kept between the cursor and the window's edge.
@@ -54,6 +54,8 @@ pub(crate) struct Reader {
     marks: Vec<Mark>,
     /// The width `lines` were laid out for. Zero before the first drawing.
     pub width: usize,
+    /// How wide a table may be: to the window's edge, past where the text is wrapped.
+    wide: usize,
     pub top: usize,
     pub height: usize,
     /// The boxes that open which are open, by their numbers.
@@ -120,6 +122,7 @@ impl Reader {
             want: 0,
             pictures: HashMap::new(),
             sized_for: 0,
+            wide: 0,
             stale: false,
         }
     }
@@ -164,10 +167,12 @@ impl Reader {
     /// changed since it last was, keeping the place: the one it was left at last time on the
     /// first drawing, and the ones on screen after that. A picture not yet sent at its size is
     /// written to `out`.
-    pub fn lay_out(&mut self, width: usize, cell: (u32, u32), out: &mut Vec<u8>) {
-        if self.width == width && self.sized_for == self.height && !self.stale {
+    pub fn lay_out(&mut self, width: usize, wide: usize, cell: (u32, u32), out: &mut Vec<u8>) {
+        let same = self.width == width && self.wide == wide;
+        if same && self.sized_for == self.height && !self.stale {
             return;
         }
+        self.wide = wide;
         let first = self.width == 0;
         let (top, cursor) = if first {
             // The place it was left at last time, as so many millionths through its block.
@@ -231,7 +236,7 @@ impl Reader {
                     .map(Line::from),
             );
         }
-        let laid = lay_out_with(&self.doc, width, &pictures, &self.open);
+        let laid = lay_out_wide(&self.doc, (width, wide), &pictures, &self.open);
         self.header = lines.len();
         self.starts = laid.starts;
         self.marks = laid.marks;

@@ -156,8 +156,8 @@ pub enum Block {
         src: String,
         alt: String,
     },
-    /// Rows of cells, each cell as plain text.
-    Table(Vec<Vec<String>>),
+    /// Rows of cells, each cell the runs of its text.
+    Table(Vec<Vec<Vec<Inline>>>),
     /// An equation set apart: the lines it takes, and the one line it is where they don't fit.
     Math {
         rows: Vec<String>,
@@ -393,17 +393,70 @@ impl Doc {
                     Block::Details { summary, blocks } => of(summary) + count(blocks),
                     Block::List { items, .. } => items.iter().map(|item| count(item)).sum(),
                     Block::Code(code) => code.text.split_whitespace().count(),
-                    Block::Table(rows) => rows
-                        .iter()
-                        .flatten()
-                        .map(|cell| cell.split_whitespace().count())
-                        .sum(),
+                    Block::Table(rows) => rows.iter().flatten().map(|cell| of(cell)).sum(),
                     Block::Image { .. } | Block::Rule | Block::Math { .. } => 0,
                 })
                 .sum()
         }
         count(&self.blocks) + self.notes.iter().map(|note| count(note)).sum::<usize>()
     }
+}
+
+/// Blocks as the runs of one stretch of text, for a table's cell: paragraphs one after
+/// another, a list's items parted by semicolons, and no pictures.
+fn in_a_line(blocks: &[Block]) -> Vec<Inline> {
+    let plain = |text: &str| Inline {
+        text: text.to_string(),
+        style: Style::default(),
+        link: None,
+        note: None,
+    };
+    let mut line: Vec<Inline> = Vec::new();
+    for block in blocks {
+        let runs: Vec<Inline> = match block {
+            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => inlines
+                .iter()
+                .map(|inline| match inline.text.as_str() {
+                    "\n" => plain(" "),
+                    _ => inline.clone(),
+                })
+                .collect(),
+            Block::Quote(inner) => in_a_line(inner),
+            Block::Details { summary, .. } => summary.clone(),
+            Block::List { items, .. } => {
+                let mut runs = Vec::new();
+                for item in items {
+                    if !runs.is_empty() {
+                        runs.push(plain("; "));
+                    }
+                    runs.extend(in_a_line(item));
+                }
+                runs
+            }
+            Block::Code(code) => vec![Inline {
+                style: Style {
+                    code: true,
+                    ..Style::default()
+                },
+                ..plain(&code.text.split_whitespace().collect::<Vec<_>>().join(" "))
+            }],
+            Block::Math { flat, .. } => vec![Inline {
+                style: Style {
+                    math: true,
+                    ..Style::default()
+                },
+                ..plain(flat)
+            }],
+            Block::Table(rows) => rows.iter().flatten().flatten().cloned().collect(),
+            Block::Image { alt, .. } => vec![plain(alt)],
+            Block::Rule => Vec::new(),
+        };
+        if !line.is_empty() && !runs.is_empty() {
+            line.push(plain(" "));
+        }
+        line.extend(runs);
+    }
+    line
 }
 
 /// MathML that doesn't say what it was written as, as the TeX it would have been.
@@ -829,7 +882,7 @@ impl Reader<'_> {
                     }) => {}
                 "table" => {
                     flow.flush();
-                    let rows: Vec<Vec<String>> = child
+                    let rows: Vec<Vec<Vec<Inline>>> = child
                         .descendants()
                         .filter(|row| row.value().as_element().is_some_and(|e| e.name() == "tr"))
                         .map(|row| {
@@ -839,7 +892,7 @@ impl Reader<'_> {
                                         .as_element()
                                         .is_some_and(|e| matches!(e.name(), "td" | "th"))
                                 })
-                                .map(collapsed_text)
+                                .map(|cell| in_a_line(&self.inner(cell, style, link)))
                                 .collect::<Vec<_>>()
                         })
                         .filter(|row| row.iter().any(|cell| !cell.is_empty()))
@@ -1330,8 +1383,8 @@ mod tests {
             [
                 Block::Paragraph(vec![plain("Line one"), plain("\n"), plain("line two¹")]),
                 Block::Table(vec![
-                    vec!["A".into(), "B".into()],
-                    vec!["1".into(), "two words".into()],
+                    vec![vec![plain("A")], vec![plain("B")]],
+                    vec![vec![plain("1")], vec![plain("two words")]],
                 ]),
             ]
         );

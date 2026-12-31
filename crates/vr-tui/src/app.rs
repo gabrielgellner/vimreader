@@ -1353,13 +1353,15 @@ impl App {
         let reader = self.reader.as_mut()?;
         let width = body.width.saturating_sub(4 + gutter).min(TEXT_WIDTH);
         reader.height = body.height as usize;
-        reader.lay_out(width as usize, self.cell, &mut self.graphics);
-        reader.scroll(0);
         // In the middle, or as far left as leaves room for the line numbers.
         let x = ((body.width - width) / 2).max(gutter + u16::from(gutter > 0));
+        // A table too wide for the text's column has the window to its right edge.
+        let wide = body.width.saturating_sub(x + 1).max(width);
+        reader.lay_out(width as usize, wide as usize, self.cell, &mut self.graphics);
+        reader.scroll(0);
         Some(Rect {
             x: body.x + x,
-            width,
+            width: wide,
             ..body
         })
     }

@@ -61,6 +61,8 @@ struct Page<'a> {
     marks: Vec<Mark>,
     pictures: &'a Pictures,
     width: usize,
+    /// How wide a table may be, where the window has more room than the text is wrapped to.
+    wide: usize,
     /// The boxes that are open, and the number the next one met has.
     open: &'a HashSet<usize>,
     details: usize,
@@ -85,11 +87,22 @@ fn count_details(blocks: &[Block]) -> usize {
 
 /// Lays a post out with some of its boxes open: those whose numbers are given.
 pub fn lay_out_with(doc: &Doc, width: usize, pictures: &Pictures, open: &HashSet<usize>) -> Laid {
+    lay_out_wide(doc, (width, width), pictures, open)
+}
+
+/// Lays a post out for a width, with another that a table too wide for the first may take.
+pub fn lay_out_wide(
+    doc: &Doc,
+    (width, wide): (usize, usize),
+    pictures: &Pictures,
+    open: &HashSet<usize>,
+) -> Laid {
     let mut page = Page {
         lines: Vec::new(),
         marks: Vec::new(),
         pictures,
         width: width.max(20),
+        wide: wide.max(width).max(20),
         open,
         details: 0,
     };
@@ -360,15 +373,9 @@ impl Page<'_> {
                     }
                 }
                 Block::Table(rows) => {
-                    let rows = table(rows, room);
-                    self.rows(
-                        Wrapped {
-                            rows,
-                            links: Vec::new(),
-                        },
-                        first,
-                        rest,
-                    );
+                    // What the window has past the text's column is the table's to use.
+                    let wide = room + (self.wide - self.width);
+                    self.rows(table(rows, room, wide), first, rest);
                 }
                 Block::Rule => {
                     let rule = Span::styled("─".repeat(room.min(24)), theme::faint());
@@ -573,23 +580,45 @@ pub(crate) fn fit(text: &str, width: usize) -> String {
     fitted
 }
 
-/// A table as aligned columns, its first row bold over a rule. Columns share the width when the
-/// cells don't fit, and a cell that still doesn't is cut.
-fn table(rows: &[Vec<String>], width: usize) -> Vec<Spans> {
+/// A table's rows, each cell wrapped to its column. One that fits the text's width is set in
+/// it. One that doesn't has `wide`, the window to its edge. One too wide even for that, with
+/// columns that would be narrower than their words, is set as a list: each row as its cells
+/// one under another, each after its column's heading.
+fn table(rows: &[Vec<Vec<Inline>>], width: usize, wide: usize) -> Wrapped {
     const GAP: &str = " │ ";
+    /// The longest word a column is made narrower than only when nothing else will do.
+    const WORD: usize = 16;
+    let mut laid = Wrapped {
+        rows: Vec::new(),
+        links: Vec::new(),
+    };
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     if columns == 0 {
-        return Vec::new();
+        return laid;
     }
-    let mut widths = vec![0; columns];
+    let text = |cell: &[Inline]| {
+        cell.iter()
+            .map(|inline| &inline.text[..])
+            .collect::<String>()
+    };
+    let (mut widths, mut least) = (vec![0; columns], vec![1; columns]);
     for row in rows {
         for (column, cell) in row.iter().enumerate() {
-            widths[column] = widths[column].max(cell.width());
+            let text = text(cell);
+            widths[column] = widths[column].max(text.width());
+            let word = text.split_whitespace().map(|word| word.width()).max();
+            least[column] = least[column].max(word.unwrap_or(0).min(WORD));
         }
     }
-    let room = width
-        .saturating_sub(GAP.width() * (columns - 1))
-        .max(columns);
+    let gaps = GAP.width() * (columns - 1);
+    let room = match widths.iter().sum::<usize>() + gaps <= width {
+        true => width,
+        false => wide,
+    };
+    let room = room.saturating_sub(gaps).max(columns);
+    if least.iter().sum::<usize>() > room && rows.len() > 1 && columns > 1 {
+        return records(rows, width);
+    }
     // The widest column gives way first, until they fit. Its cells then go onto more lines.
     while widths.iter().sum::<usize>() > room {
         let widest = (0..columns)
@@ -600,7 +629,6 @@ fn table(rows: &[Vec<String>], width: usize) -> Vec<Spans> {
         }
         widths[widest] -= 1;
     }
-    let mut lines = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let style = if index == 0 {
             theme::bold()
@@ -608,42 +636,98 @@ fn table(rows: &[Vec<String>], width: usize) -> Vec<Spans> {
             Style::new()
         };
         // Each cell wrapped to its column, and the row as tall as its tallest cell.
-        let cells: Vec<Vec<String>> = widths
+        let empty = Vec::new();
+        let mut cells: Vec<Wrapped> = widths
             .iter()
             .enumerate()
             .map(|(column, &wide)| {
-                let inline = Inline {
-                    text: row.get(column).cloned().unwrap_or_default(),
-                    style: Default::default(),
-                    link: None,
-                    note: None,
-                };
-                wrap(&[inline], wide.max(1), Style::new())
-                    .into_iter()
-                    .map(|spans| spans.iter().map(|span| &span.content[..]).collect())
-                    .collect()
+                wrap_marked(row.get(column).unwrap_or(&empty), wide.max(1), style)
             })
             .collect();
-        let tall = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let tall = cells
+            .iter()
+            .map(|cell| cell.rows.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let from = laid.rows.len();
         for line in 0..tall {
             let mut spans = Vec::new();
             for (column, &wide) in widths.iter().enumerate() {
                 if column > 0 {
                     spans.push(Span::styled(GAP, theme::faint()));
                 }
-                let cell = cells[column].get(line).map_or("", String::as_str);
-                spans.push(Span::styled(fit(cell, wide), style));
+                let cell = cells[column].rows.get_mut(line).map(std::mem::take);
+                let cell = cell.unwrap_or_default();
+                let used = width_of(&cell);
+                spans.extend(cell);
+                spans.push(Span::raw(" ".repeat(wide.saturating_sub(used))));
             }
-            lines.push(spans);
+            laid.rows.push(spans);
         }
-        let wrapped = cells.iter().any(|cell| cell.len() > 1);
-        if (index == 0 && rows.len() > 1) || (wrapped && index + 1 < rows.len()) {
+        // Where each cell's links are, counted from the table's left edge.
+        let mut left = 0;
+        for (column, cell) in cells.into_iter().enumerate() {
+            for (line, across, target) in cell.links {
+                laid.links
+                    .push((from + line, across.start + left..across.end + left, target));
+            }
+            left += widths[column] + GAP.width();
+        }
+        if (index == 0 && rows.len() > 1) || (tall > 1 && index + 1 < rows.len()) {
             // Under the heading, and between rows when a row is more than a line.
             let rule: Vec<String> = widths.iter().map(|&wide| "─".repeat(wide)).collect();
-            lines.push(vec![Span::styled(rule.join("─┼─"), theme::faint())]);
+            laid.rows
+                .push(vec![Span::styled(rule.join("─┼─"), theme::faint())]);
         }
     }
-    lines
+    laid
+}
+
+/// A table as a list, for one with more columns than there's room for: each row after the
+/// first as its cells one under another, each after what the first row calls its column.
+fn records(rows: &[Vec<Vec<Inline>>], width: usize) -> Wrapped {
+    let mut laid = Wrapped {
+        rows: Vec::new(),
+        links: Vec::new(),
+    };
+    let plain = |text: String, bold: bool| Inline {
+        text,
+        style: vr_core::doc::Style {
+            bold,
+            ..Default::default()
+        },
+        link: None,
+        note: None,
+    };
+    let headings = &rows[0];
+    for (index, row) in rows.iter().enumerate().skip(1) {
+        if index > 1 {
+            laid.rows.push(vec![Span::styled(
+                "─".repeat(width.min(24)),
+                theme::faint(),
+            )]);
+        }
+        for (column, cell) in row.iter().enumerate().filter(|(_, cell)| !cell.is_empty()) {
+            let heading: String = headings
+                .get(column)
+                .map(|heading| heading.iter().map(|inline| &inline.text[..]).collect())
+                .unwrap_or_default();
+            let mut runs = Vec::new();
+            if !heading.trim().is_empty() {
+                runs.push(plain(heading.trim().to_string(), true));
+                runs.push(plain(": ".to_string(), false));
+            }
+            runs.extend(cell.iter().cloned());
+            let wrapped = wrap_marked(&runs, width, Style::new());
+            let from = laid.rows.len();
+            laid.rows.extend(wrapped.rows);
+            let links = wrapped.links.into_iter();
+            laid.links
+                .extend(links.map(|(line, across, target)| (from + line, across, target)));
+        }
+    }
+    laid
 }
 
 #[cfg(test)]
@@ -713,6 +797,53 @@ mod tests {
                 "a    │ a long note  ",
                 "     │ that is cut  ",
             ]
+        );
+    }
+
+    #[test]
+    fn a_table_too_wide_for_the_text_takes_the_window_and_then_becomes_a_list() {
+        let html = "<table><tr><th>Name</th><th>What it does</th><th>Since</th></tr>\
+            <tr><td><a href='https://a.example/'>alpha</a></td><td>the first of them</td><td>2019</td></tr>\
+            <tr><td>beta</td><td>the <b>second</b></td><td>2021</td></tr></table>";
+        let doc = doc::parse(html, None);
+        let lay =
+            |width, wide| lay_out_wide(&doc, (width, wide), &Pictures::new(), &HashSet::new());
+        // With the window's room it's set whole, though the text's column is narrower.
+        let wide = lay(24, 40);
+        assert_eq!(
+            text(&wide.lines),
+            [
+                "Name  │ What it does      │ Since",
+                "──────┼───────────────────┼──────",
+                "alpha │ the first of them │ 2019 ",
+                "beta  │ the second        │ 2021 ",
+            ]
+        );
+        // A link in a cell is a link still, where it is.
+        assert_eq!(wide.marks.len(), 1);
+        assert_eq!(
+            (wide.marks[0].line, wide.marks[0].columns.clone()),
+            (2, 0..5)
+        );
+        // Without it the columns would be narrower than their words, so each row is a list.
+        let narrow = lay(20, 20);
+        assert_eq!(
+            text(&narrow.lines),
+            [
+                "Name: alpha",
+                "What it does: the",
+                "first of them",
+                "Since: 2019",
+                "────────────────────",
+                "Name: beta",
+                "What it does: the",
+                "second",
+                "Since: 2021",
+            ]
+        );
+        assert_eq!(
+            (narrow.marks[0].line, narrow.marks[0].columns.clone()),
+            (0, 6..11)
         );
     }
 

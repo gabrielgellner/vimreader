@@ -84,6 +84,10 @@ A post has a cursor, moved as in Vim: `h j k l`, `w b e`, `0 ^ $`, `{ }`, `gg G`
   cited are taken out of the post's end.
 - Code is coloured where the page's own highlighter has marked its keywords, strings and
   comments, as Pygments, Chroma, Rouge, highlight.js and Prism do when they run on the server.
+- A table's cells wrap to their columns and keep their links and emphasis. One too wide for the
+  text's column takes the window to its right edge. One too wide even for that, whose columns
+  would be narrower than their words, is set as a list: each row as its cells one under another,
+  each after its column's heading.
 - Equations are set in Unicode. In a line of text one is a line: `x_{n+1}` is `xₙ₊₁` and
   `\frac{a}{b}` is `a/b`. Set apart it has room: a fraction is stacked, a sum has its limits over
   and under it, a matrix is rows and columns between tall brackets. They're read from TeX left in
