@@ -154,6 +154,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("queue", "", "the newest from each subject, as one list"),
     ("quit", "", "leave"),
+    (
+        "refetch",
+        "",
+        "read the post's page again, or on a subscription every post's",
+    ),
     ("refresh", "", "fetch every subscription"),
     ("search", "<words>", "every post with the words"),
     (

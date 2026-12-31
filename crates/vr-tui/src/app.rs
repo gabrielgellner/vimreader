@@ -1378,6 +1378,50 @@ impl App {
         Ok(())
     }
 
+    /// Reads pages again for what was taken from them before: the post being read, the
+    /// post under the cursor, or every post of the subscription under it. What a page gives
+    /// changes as the program learns to read more of it.
+    fn refetch(&mut self) -> Result<()> {
+        if self.reader.is_some() {
+            self.fetch_full();
+            return Ok(());
+        }
+        match self.rows.get(self.cursor) {
+            Some(&Row::Post(feed, post)) => {
+                let head = &self.feeds[feed].posts[post];
+                match head.url.clone() {
+                    Some(url) => {
+                        if self.fetching.insert(head.id) {
+                            self.jobs.article(head.id, url);
+                        }
+                        self.status = "fetching the full text".to_string();
+                    }
+                    None => self.status = "the post has no page to fetch".to_string(),
+                }
+            }
+            Some(&Row::Feed(feed)) if self.feeds[feed].feed.id != SHELF => {
+                let (id, title) = (
+                    self.feeds[feed].feed.id,
+                    self.feeds[feed].feed.title.clone(),
+                );
+                // The newest are fetched now, and the rest as each is opened.
+                let forgotten = self.store.forget_full(id)?;
+                self.no_article.clear();
+                self.fetch_ahead(id)?;
+                self.reload()?;
+                self.status = match forgotten {
+                    0 => format!("no post of {title} was read from its page"),
+                    1 => format!("1 post of {title} will be read from its page again"),
+                    posts => {
+                        format!("{posts} posts of {title} will be read from their pages again")
+                    }
+                };
+            }
+            _ => self.status = "refetch a post or a subscription".to_string(),
+        }
+        Ok(())
+    }
+
     /// Fetches the article from the page of the post being read, in the background.
     fn fetch_full(&mut self) {
         let Some(reader) = &self.reader else { return };
@@ -3108,6 +3152,7 @@ impl App {
                 }
             }
             "why" => self.why(),
+            "refetch" => self.refetch()?,
             "keep" => match self.feed_under().map(|feed| self.feeds[feed].feed.clone()) {
                 Some(feed) if feed.trial.is_some() => {
                     self.store.set_trial(feed.id, None)?;

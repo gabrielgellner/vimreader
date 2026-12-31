@@ -447,6 +447,17 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets the articles taken from the pages of a feed's posts, and which pages gave
+    /// none, so they're read from their pages again. Returns how many posts that is.
+    pub fn forget_full(&self, feed_id: i64) -> Result<usize> {
+        let forgotten = self.conn.execute(
+            "UPDATE posts SET full_html = NULL, full_tried = NULL, indexed = NULL, words = NULL
+             WHERE feed_id = ?1 AND (full_html IS NOT NULL OR full_tried IS NOT NULL)",
+            [feed_id],
+        )?;
+        Ok(forgotten)
+    }
+
     /// Notes that a post's page was fetched and no article found on it, so it isn't fetched
     /// ahead again.
     pub fn set_full_tried(&self, post_id: i64, now: i64) -> Result<()> {
@@ -949,6 +960,27 @@ mod tests {
         assert_eq!(store.rolls().unwrap(), [(feed, both[0].clone())]);
         store.remove_feed(feed).unwrap();
         assert!(store.rolls().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_feed_s_articles_are_forgotten_to_be_read_again() {
+        let mut store = Store::in_memory().unwrap();
+        let (feed, _) = store
+            .add_feed("https://a.example/f", "A blog", None, None)
+            .unwrap();
+        let fetched = Fetched {
+            posts: vec![post("1", "One", Some(1)), post("2", "Two", Some(2))],
+            ..Default::default()
+        };
+        store.save_fetch(feed, &fetched, 10).unwrap();
+        let heads = store.post_heads().unwrap();
+        store
+            .set_full(heads[0].id, "<p>The whole of it.</p>")
+            .unwrap();
+        store.set_full_tried(heads[1].id, 20).unwrap();
+        assert_eq!(store.forget_full(feed).unwrap(), 2);
+        assert_eq!(store.post(heads[0].id).unwrap().unwrap().full_html, None);
+        assert_eq!(store.forget_full(feed).unwrap(), 0);
     }
 
     #[test]
