@@ -39,6 +39,9 @@ type Result<T> = std::result::Result<T, StoreError>;
 const RECENT: usize = 3;
 /// A day, in seconds.
 const DAY: i64 = 86_400;
+/// How long after the last fetch of every subscription the next one starts by itself, in
+/// seconds: the reader may be left running for days, hidden and shown again.
+const REFRESH_EVERY: i64 = 30 * 60;
 /// How fast a post is taken to be read, for the minutes beside it.
 const WORDS_A_MINUTE: usize = 230;
 /// How long a trial runs: three weeks.
@@ -255,6 +258,11 @@ pub struct App {
     pending: usize,
     asked: usize,
     new_posts: usize,
+    /// When every subscription was last asked for, by the clock on the wall: one that stops
+    /// while the machine sleeps would leave the morning with last night's posts.
+    refreshed: i64,
+    /// Whether the fetch under way started by itself, which says nothing when it brings nothing.
+    timed: bool,
     /// `g` or `z`, waiting for its second key.
     prefix: Option<char>,
     /// Since when it has waited, and whether what can follow it is shown yet.
@@ -523,6 +531,8 @@ impl App {
             pending: 0,
             asked: 0,
             new_posts: 0,
+            refreshed: vr_core::now(),
+            timed: false,
             prefix: None,
             prefix_since: None,
             prefix_shown: false,
@@ -977,6 +987,7 @@ impl App {
 
     /// Fetches every subscription, in the background.
     pub fn refresh(&mut self) {
+        self.refreshed = vr_core::now();
         let subscribed = self.feeds.iter().filter(|view| view.feed.id != SHELF);
         let feeds: Vec<Feed> = subscribed.map(|view| view.feed.clone()).collect();
         if feeds.is_empty() || self.pending > 0 {
@@ -985,7 +996,13 @@ impl App {
         self.pending = feeds.len();
         self.asked = feeds.len();
         self.new_posts = 0;
+        self.timed = false;
         self.jobs.refresh(feeds);
+    }
+
+    /// Whether it's time to fetch every subscription unasked.
+    fn refresh_due(&self, now: i64) -> bool {
+        self.pending == 0 && now - self.refreshed >= REFRESH_EVERY
     }
 
     /// Takes in the fetches that have finished. True when something changed on screen.
@@ -1002,6 +1019,9 @@ impl App {
                     self.pending = self.pending.saturating_sub(1);
                     if self.pending == 0 {
                         self.status = match self.new_posts {
+                            // Nobody asked, so there's nobody to tell, and what the line
+                            // says already is left on it.
+                            0 if self.timed => std::mem::take(&mut self.status),
                             0 => "nothing new".to_string(),
                             1 => "1 new post".to_string(),
                             new => format!("{new} new posts"),
@@ -1256,6 +1276,11 @@ impl App {
                 changed = true;
             }
             (Some(_), Some(_)) => {}
+        }
+        if self.refresh_due(vr_core::now()) {
+            self.refresh();
+            self.timed = true;
+            changed = true;
         }
         Ok(changed)
     }
@@ -4411,6 +4436,17 @@ mod tests {
         assert_eq!(app.status, ":q to quit");
         keys(&mut app, ":q\n");
         assert!(app.quit);
+    }
+
+    #[test]
+    fn subscriptions_are_fetched_again_half_an_hour_after_the_last_time() {
+        let mut app = app();
+        let asked = app.refreshed;
+        assert!(!app.refresh_due(asked + REFRESH_EVERY - 1));
+        assert!(app.refresh_due(asked + REFRESH_EVERY));
+        // Not on top of a fetch that's still under way.
+        app.pending = 1;
+        assert!(!app.refresh_due(asked + REFRESH_EVERY));
     }
 
     #[test]
