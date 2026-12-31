@@ -168,6 +168,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("try", "[address]", "subscribe for three weeks, to see"),
     ("unsubscribe", "", "drop the subscription under the cursor"),
+    ("why", "", "what your ratings say of what the cursor is on"),
 ];
 
 /// What `:set` takes.

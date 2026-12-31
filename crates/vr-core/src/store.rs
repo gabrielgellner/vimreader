@@ -6,6 +6,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::fetch::Fetched;
+use crate::taste::Rated;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -182,6 +183,13 @@ CREATE TABLE IF NOT EXISTS passed (
 CREATE TABLE IF NOT EXISTS opened (
     url TEXT PRIMARY KEY,
     at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rated (
+    url   TEXT PRIMARY KEY,
+    site  TEXT NOT NULL,
+    title TEXT NOT NULL,
+    liked INTEGER NOT NULL,
+    at    INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     name  TEXT PRIMARY KEY,
@@ -719,6 +727,39 @@ impl Store {
         Ok(urls)
     }
 
+    /// Keeps what the reader said of a link, or with `None` forgets it.
+    pub fn set_rated(&self, rated: &Rated, liked: Option<bool>, now: i64) -> Result<()> {
+        match liked {
+            Some(liked) => self.conn.execute(
+                "INSERT INTO rated (url, site, title, liked, at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (url) DO UPDATE SET liked = excluded.liked, at = excluded.at",
+                params![rated.url, rated.site, rated.title, liked, now],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM rated WHERE url = ?1", [&rated.url])?,
+        };
+        Ok(())
+    }
+
+    /// Every link the reader has rated, the first rated first.
+    pub fn rated(&self) -> Result<Vec<Rated>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT url, site, title, liked FROM rated ORDER BY at, url")?;
+        let rated = statement
+            .query_map([], |row| {
+                Ok(Rated {
+                    url: row.get(0)?,
+                    site: row.get(1)?,
+                    title: row.get(2)?,
+                    liked: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rated)
+    }
+
     pub fn set_position(&self, post_id: i64, position: f64) -> Result<()> {
         self.conn.execute(
             "UPDATE posts SET position = ?2 WHERE id = ?1",
@@ -753,6 +794,24 @@ mod tests {
             published,
             html: "<p>text</p>".into(),
         }
+    }
+
+    #[test]
+    fn a_rating_is_kept_changed_and_forgotten() {
+        let store = Store::in_memory().unwrap();
+        let mut one = Rated {
+            url: "https://a.example/one".into(),
+            site: "a.example".into(),
+            title: "One".into(),
+            liked: true,
+        };
+        store.set_rated(&one, Some(true), 10).unwrap();
+        assert_eq!(store.rated().unwrap(), [one.clone()]);
+        store.set_rated(&one, Some(false), 20).unwrap();
+        one.liked = false;
+        assert_eq!(store.rated().unwrap(), [one.clone()]);
+        store.set_rated(&one, None, 30).unwrap();
+        assert!(store.rated().unwrap().is_empty());
     }
 
     #[test]
